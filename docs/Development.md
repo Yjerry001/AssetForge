@@ -74,3 +74,12 @@ npx tauri build
 - 可用磁盘空间：约 162.7 GB
 - 结论：系统组件曾有损坏，磁盘表面检查未发现问题
 
+
+### 2026-12-30 01:07（本机时间）
+
+- 前置条件：DISM/SFC 已完成修复，重启后无新的 WHEA 事件，UE5 未运行
+- 构建环境：通过 VS 2026 `VsDevCmd.bat` 初始化完整 MSVC 环境，Rust 1.97 MSVC，单任务，`codegen-units=1`
+- 进展：已越过 `vswhom-sys` C++ 构建阶段，说明 MSVC 环境变量问题已解决
+- 失败位置：`schemars 0.8.22`，`rustc STATUS_ACCESS_VIOLATION`
+- 结果：未生成 EXE/MSI，已清理 Rust 中间产物
+
