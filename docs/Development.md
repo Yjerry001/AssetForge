@@ -42,3 +42,12 @@ npx tauri build
 - 原生阶段：在 `syn 2.0.119` crate 处触发 `rustc STATUS_ACCESS_VIOLATION`
 - 结果：未生成 EXE/MSI。已停止重试并保留日志条件，避免再次触发系统不稳定
 
+
+### 2026-12-29 23:51（本机时间）
+
+- 前置条件：UE5 已关闭，本次启动后未出现新的 WHEA 事件，约 17.45 GB 可用内存
+- 工具链：Rust 1.97.0 MSVC，`CARGO_BUILD_JOBS=1`，`codegen-units=1`
+- 进展：前端构建通过，Rust 已编译通过 `syn`、`percent-encoding` 等前序 crate
+- 失败位置：`serde_with 3.25.0`，`rustc STATUS_ACCESS_VIOLATION`
+- 结果：未生成 EXE/MSI，已停止并清理  Rust 中间产物
+
