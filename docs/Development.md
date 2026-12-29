@@ -51,3 +51,17 @@ npx tauri build
 - 失败位置：`serde_with 3.25.0`，`rustc STATUS_ACCESS_VIOLATION`
 - 结果：未生成 EXE/MSI，已停止并清理  Rust 中间产物
 
+
+## 软件环境排查记录
+
+### 2026-12-29
+
+- Rust 1.97.0 MSVC、Cargo 1.97.0、LLVM 22.1.6 版本一致
+- Rust 工具链安装目录存在，最小 `rustc` 程序编译并运行成功
+- 空 Cargo 项目执行 `cargo check --offline -j1` 成功
+- AssetForge `cargo metadata --offline --no-deps` 成功
+- 因此基础 Rust/Cargo 软件链路正常
+- Tauri 依赖构建在不同 crate 上随机触发 `rustc STATUS_ACCESS_VIOLATION`
+- DISM CheckHealth 和 SFC verifyonly 需要管理员终端，本次未执行
+- Clash Verge 仅作为网络代理保留，未修改系统网络设置
+
