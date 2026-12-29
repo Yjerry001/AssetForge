@@ -29,3 +29,16 @@ npx tauri build
 ```
 
 `npm run build` 只构建前端。`npx tauri build` 会编译 Rust 并生成 Windows 安装包，建议关闭其他高负载程序后执行。
+
+## 构建验证记录
+
+### 2026-12-29 22:00（本机时间）
+
+- 条件：UE5 项目已关闭，未主动运行其他高负载应用
+- 工具链：Rust 1.97.0 MSVC、Visual Studio Community 2026、Tauri 2.x
+- 编译约束：`CARGO_BUILD_JOBS=1`，`codegen-units=1`，关闭增量编译
+- 开始前可用内存：约 16.15 GB / 31.62 GB
+- 前端阶段：`npm run build` 通过
+- 原生阶段：在 `syn 2.0.119` crate 处触发 `rustc STATUS_ACCESS_VIOLATION`
+- 结果：未生成 EXE/MSI。已停止重试并保留日志条件，避免再次触发系统不稳定
+
