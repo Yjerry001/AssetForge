@@ -65,3 +65,12 @@ npx tauri build
 - DISM CheckHealth 和 SFC verifyonly 需要管理员终端，本次未执行
 - Clash Verge 仅作为网络代理保留，未修改系统网络设置
 
+
+### 2026-12-29 系统完整性检查
+
+- DISM `/RestoreHealth`：成功完成
+- SFC：发现损坏文件并成功修复
+- CHKDSK `C: /scan`：文件系统无问题，坏扇区 0 KB
+- 可用磁盘空间：约 162.7 GB
+- 结论：系统组件曾有损坏，磁盘表面检查未发现问题
+
