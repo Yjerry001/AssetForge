@@ -1,7 +1,7 @@
 {
   "name": "assetforge",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -13,14 +13,13 @@
   },
   "dependencies": {
     "@tauri-apps/api": "^2.9.0",
-    "@tauri-apps/plugin-dialog": "^2.9.0",
-    "@types/three": "^0.188.0",
     "lucide-react": "^0.468.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "three": "^0.188.0"
   },
   "devDependencies": {
+    "@types/three": "^0.188.0",
     "@tauri-apps/cli": "^2.9.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",

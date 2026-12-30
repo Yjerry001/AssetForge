@@ -1,30 +1,23 @@
 import { invoke } from '@tauri-apps/api/core'
+import type { Asset, AssetKind, Plan, PlanOp } from './types'
 
-export type BridgeOperation = 'ping' | 'import' | 'export'
-
-export type BridgeCommand = {
-  schemaVersion: '1'
-  requestId: string
-  operation: BridgeOperation
-  [key: string]: unknown
+export function desktop<T>(action: string, args: Record<string, unknown> = {}) {
+  return invoke<T>('desktop', { action, args })
 }
-
-export function createBridgeRequestId(operation: BridgeOperation) {
-  return `assetforge-${operation}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+export const typeLabels: Record<AssetKind, string> = { static_mesh: '模型', material: '材质', texture: '贴图', unreal: 'UE 原生' }
+export const actions: Record<PlanOp, string> = { import: '导入 UE', export: '从 UE 导出', content: '生成内容插件' }
+export const toolNames: Record<PlanOp, string> = {
+  import: 'prepare_import_plan', export: 'prepare_export_plan', content: 'prepare_content_plugin',
 }
-
-export function registerBridgeRoot(bridgeRoot: string) {
-  return invoke<Record<string, unknown>>('register_bridge_root', { bridgeRoot })
+export const states: Record<Plan['state'], string> = {
+  pending: '待确认', running: '执行中', succeeded: '已完成', failed: '失败', partial: '部分完成', cancelled: '已取消', unknown: '待核验',
 }
-
-export function sendBridgeCommand(command: BridgeCommand) {
-  return invoke<string>('bridge_send_command', { command })
+export const canImport = (asset: Asset) => asset.kind === 'static_mesh' || asset.kind === 'texture'
+export function size(bytes: number) {
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB']
+  const i = bytes ? Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024))) : 0
+  return (bytes / 1024 ** i).toFixed(i ? 1 : 0) + ' ' + units[i]
 }
-
-export function readBridgeStatus() {
-  return invoke<Record<string, unknown>>('bridge_read_status')
-}
-
-export function readBridgeResponse(requestId: string) {
-  return invoke<Record<string, unknown> | null>('bridge_read_response', { requestId })
+export function time(seconds: number) {
+  return new Date(seconds * 1000).toLocaleString('zh-CN', {month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit'})
 }

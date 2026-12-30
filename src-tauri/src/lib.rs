@@ -1,249 +1,234 @@
-use serde::Serialize;
+mod bridge;
+mod catalog;
+mod control;
+mod mcp;
+mod plans;
+mod preview;
+#[cfg(test)]
+mod tests;
+
+use plans::string;
+use serde_json::{json, Value};
 use std::{
     fs,
-    path::{Path, PathBuf},
-    sync::Mutex,
-    time::UNIX_EPOCH,
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
 };
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 
-const MAX_RETURNED_ASSETS: usize = 2_000;
+type Af<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+static PROFILE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-#[derive(Default)]
-pub struct AppState {
-    pub active_library: Mutex<Option<String>>,
-    pub active_bridge_root: Mutex<Option<PathBuf>>,
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct IndexedFile {
-    pub id: String,
-    pub name: String,
-    pub relative_path: String,
-    pub source_path: String,
-    pub size: u64,
-    pub modified_at: u64,
-    pub kind: String,
-    pub format: String,
-    pub tags: Vec<String>,
+fn database_path() -> Af<PathBuf> {
+    let dir = dirs::data_local_dir()
+        .ok_or("无法定位用户应用数据目录")?
+        .join("com.assetforge.desktop");
+    fs::create_dir_all(&dir)?;
+    let file = PROFILE
+        .get()
+        .map(|name| format!("catalog-v2-{name}.sqlite"))
+        .unwrap_or_else(|| "catalog-v2.sqlite".into());
+    Ok(dir.join(file))
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ScanSummary {
-    pub root: String,
-    pub files_found: usize,
-    pub assets: Vec<IndexedFile>,
-    pub status: String,
+fn pick_project(app: &AppHandle) -> Af<Option<PathBuf>> {
+    Ok(app
+        .dialog()
+        .file()
+        .set_title("选择 Unreal 工程文件")
+        .add_filter("Unreal Engine", &["uproject"])
+        .blocking_pick_file()
+        .map(|p| p.into_path())
+        .transpose()?)
 }
 
-#[tauri::command]
-fn scan_library(root: String, app: AppHandle, state: State<'_, AppState>) -> Result<ScanSummary, String> {
-    let root_path = PathBuf::from(&root);
-    if !root_path.is_dir() {
-        return Err(format!("存储根目录不存在或不是目录: {root}"));
+fn dispatch(app: &AppHandle, action: &str, args: &Value) -> Af<Value> {
+    #[cfg(windows)]
+    if action == "control_reply" {
+        return control::reply(app, args);
     }
-    app.asset_protocol_scope()
-        .allow_directory(&root_path, true)
-        .map_err(|error| format!("无法授权预览目录: {error}"))?;
-
-    let mut assets = Vec::new();
-    let mut files_found = 0usize;
-    walk_directory(&root_path, &root_path, &mut files_found, &mut assets)?;
-
-    *state.active_library.lock().map_err(|_| "无法锁定应用状态")? = Some(root.clone());
-    Ok(ScanSummary {
-        root,
-        files_found,
-        assets,
-        status: "completed".into(),
-    })
-}
-
-fn walk_directory(
-    root: &Path,
-    directory: &Path,
-    files_found: &mut usize,
-    assets: &mut Vec<IndexedFile>,
-) -> Result<(), String> {
-    let entries = fs::read_dir(directory).map_err(|error| error.to_string())?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if should_skip_directory(&path) {
-                continue;
+    let mut db = catalog::open(&database_path()?)?;
+    match action {
+        #[cfg(windows)]
+        "control_ready" => control::attach(app, &db),
+        "read_plan" => plans::status(&db, string(args, "planId")?, true),
+        "overview" => Ok(
+            json!({"libraries":catalog::libraries(&db,true)?,"projects":bridge::projects(&db,true)?,
+            "plans":plans::recent(&db)?,"version":env!("CARGO_PKG_VERSION"),"executable":std::env::current_exe()?,"profile":PROFILE.get()}),
+        ),
+        "add_library" => {
+            let Some(selected) = app
+                .dialog()
+                .file()
+                .set_title("添加一个资产文件夹，不支持整盘")
+                .blocking_pick_folder()
+            else {
+                return Ok(Value::Null);
+            };
+            let root = catalog::directory(&selected.into_path()?)?;
+            catalog::scan(&mut db, &root)
+        }
+        "scan_library" => {
+            let root = catalog::library_root(&db, string(args, "libraryId")?)?;
+            catalog::scan(&mut db, &root)
+        }
+        "forget_library" => {
+            let id = string(args, "libraryId")?;
+            db.execute("DELETE FROM libraries WHERE id=?", [id])?;
+            Ok(json!({"removed":true}))
+        }
+        "connect_ue" => {
+            let Some(file) = pick_project(app)? else {
+                return Ok(Value::Null);
+            };
+            bridge::connect(&mut db, &file)
+        }
+        "refresh_ue" => {
+            let file = bridge::registered(&db, string(args, "projectId")?)?;
+            bridge::connect(&mut db, &file)
+        }
+        "install_bridge" => {
+            let Some(file) = pick_project(app)? else {
+                return Ok(Value::Null);
+            };
+            let project = bridge::project_file(&file)?;
+            let ok=app.dialog().message(format!("在下列工程的 Plugins 目录安装 AssetForge Bridge？\n{}\n\n不会覆盖已有插件。安装后请重启该工程。",project.display()))
+                .title("安装 UE 编辑器插件").buttons(MessageDialogButtons::OkCancel).blocking_show();
+            if !ok {
+                return Ok(Value::Null);
             }
-            walk_directory(root, &path, files_found, assets)?;
-            continue;
+            bridge::install(
+                &project,
+                std::env::current_exe()?.parent().ok_or("找不到应用目录")?,
+            )
         }
-        if !path.is_file() {
-            continue;
+        "preview" => {
+            let files = preview::files(&db, args)?;
+            let mut report = files.report;
+            if !files.allowed {
+                return Ok(report);
+            }
+            let scope = app.asset_protocol_scope();
+            scope.allow_file(&files.source)?;
+            for dep in files.dependencies.values() {
+                scope.allow_file(dep)?;
+            }
+            report["path"] = json!(files.source);
+            report["dependencies"] = json!(files.dependencies);
+            Ok(report)
         }
-
-        let Some((kind, format, tags)) = classify_file(&path) else {
-            continue;
-        };
-        *files_found += 1;
-        if assets.len() >= MAX_RETURNED_ASSETS {
-            continue;
+        "save_thumbnail" => preview::save(&db, args),
+        "cached_thumbnails" => preview::cached(&db, args),
+        "reveal_asset" => {
+            let asset = catalog::get(&db, string(args, "assetId")?)?;
+            tauri_plugin_opener::reveal_item_in_dir(catalog::file(&db, &asset)?)?;
+            Ok(Value::Null)
         }
-
-        let metadata = fs::metadata(&path).map_err(|error| error.to_string())?;
-        let relative_path = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let modified_at = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map(|duration| duration.as_secs())
-            .unwrap_or_default();
-
-        assets.push(IndexedFile {
-            id: format!("file-{:x}", stable_id(&relative_path, metadata.len())),
-            name: path
-                .file_stem()
-                .and_then(|name| name.to_str())
-                .unwrap_or("Untitled")
-                .to_string(),
-            relative_path,
-            source_path: path.to_string_lossy().to_string(),
-            size: metadata.len(),
-            modified_at,
-            kind: kind.to_string(),
-            format: format.to_string(),
-            tags,
-        });
+        "reveal_output" => {
+            let path = plans::output_path(&db, string(args, "planId")?)?;
+            tauri_plugin_opener::reveal_item_in_dir(path)?;
+            Ok(Value::Null)
+        }
+        "execute_plan" => plans::execute(&mut db, string(args, "planId")?),
+        "cancel_plan" => plans::cancel(&db, string(args, "planId")?),
+        "reconcile_plan" => plans::reconcile(&mut db, string(args, "planId")?),
+        "locate_assets" => catalog::locate(&db, args),
+        "validate_control" => {
+            control::validate(string(args, "name")?, &args["args"])?;
+            Ok(Value::Null)
+        }
+        "tools" => {
+            let mut tools = mcp::tools(true);
+            #[cfg(windows)]
+            for mut tool in control::tools() {
+                tool["desktop"] = json!(true);
+                tools.push(tool);
+            }
+            Ok(json!(tools))
+        }
+        _ => mcp::call(&db, action, args, true, "desktop"),
     }
-    Ok(())
-}
-
-fn should_skip_directory(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .map(|name| matches!(name, ".assetforge" | ".git" | "node_modules" | "target" | "dist"))
-        .unwrap_or(false)
-}
-
-fn classify_file(path: &Path) -> Option<(&'static str, String, Vec<String>)> {
-    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    let (kind, format, tag) = match extension.as_str() {
-        "fbx" => ("static_mesh", "FBX".to_string(), "模型"),
-        "obj" => ("static_mesh", "OBJ".to_string(), "模型"),
-        "glb" => ("static_mesh", "GLB".to_string(), "模型"),
-        "gltf" => ("static_mesh", "GLTF".to_string(), "模型"),
-        "uasset" => ("static_mesh", "UASSET".to_string(), "Unreal"),
-        "umap" => ("environment", "UMAP".to_string(), "Unreal"),
-        "png" | "jpg" | "jpeg" | "tga" | "exr" | "hdr" => ("texture", extension.to_uppercase(), "纹理"),
-        "mat" | "material" => ("material", extension.to_uppercase(), "材质"),
-        _ => return None,
-    };
-    Some((kind, format, vec![tag.to_string()]))
-}
-fn stable_id(path: &str, size: u64) -> u64 {
-    let mut hash = 0xcbf29ce484222325u64 ^ size;
-    for byte in path.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
 }
 
 #[tauri::command]
-fn get_app_status() -> serde_json::Value {
-    serde_json::json!({ "version": "0.1.0", "indexer": "ready", "mode": "local" })
+async fn desktop(app: AppHandle, action: String, args: Value) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        dispatch(&app, &action, &args).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
-fn valid_request_id(request_id: &str) -> bool {
-    !request_id.is_empty()
-        && request_id
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.'))
-}
-
-fn active_bridge_root(state: &State<'_, AppState>) -> Result<PathBuf, String> {
-    state
-        .active_bridge_root
-        .lock()
-        .map_err(|_| "无法锁定应用状态")?
-        .clone()
-        .ok_or_else(|| "尚未注册 UE 桥接目录".to_string())
-}
-
-#[tauri::command]
-fn register_bridge_root(bridge_root: String, state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    let root = PathBuf::from(&bridge_root)
-        .canonicalize()
-        .map_err(|error| format!("桥接目录不可访问: {error}"))?;
-    let is_expected_name = root.file_name().and_then(|value| value.to_str()) == Some("AssetForgeBridge");
-    let is_saved_child = root.parent().and_then(Path::file_name).and_then(|value| value.to_str()) == Some("Saved");
-    if !is_expected_name || !is_saved_child || !root.join("status.json").is_file() {
-        return Err("请选择 UE 项目 Saved/AssetForgeBridge 目录，并确认插件已经启动".to_string());
+fn command_line() -> Af<bool> {
+    let mut args = std::env::args().skip(1).peekable();
+    let mut mcp = false;
+    let mut tool = None;
+    let mut payload = None;
+    let mut access = mcp::Access::default();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--mcp" => mcp = true,
+            "--allow-ui" => access.ui = true,
+            "--allow-plans" => access.plans = true,
+            "--call" => tool = Some(args.next().ok_or("缺少工具名称")?),
+            "--args" => payload = Some(args.next().ok_or("缺少 JSON 参数")?),
+            "--profile" => {
+                let name = args.next().ok_or("缺少配置名称")?;
+                if !(1..=40).contains(&name.len())
+                    || !name
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+                {
+                    return Err("配置名称仅允许字母、数字、下划线和短横线".into());
+                }
+                PROFILE
+                    .set(name.to_ascii_lowercase())
+                    .map_err(|_| "配置重复")?;
+            }
+            _ => return Err(format!("未知参数 {arg}").into()),
+        }
     }
-    let status: serde_json::Value = serde_json::from_str(
-        &fs::read_to_string(root.join("status.json")).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())?;
-    let has_bridge_identity = status.get("bridgeVersion").and_then(serde_json::Value::as_str).is_some()
-        && status.get("engineVersion").and_then(serde_json::Value::as_str).is_some()
-        && status.get("projectDirectory").and_then(serde_json::Value::as_str).is_some();
-    if !has_bridge_identity {
-        return Err("status.json 不是 AssetForge UE 桥接器生成的文件".to_string());
+    if mcp && tool.is_some() || tool.is_none() && payload.is_some() {
+        return Err("请用 --mcp 或 --call 工具名 --args JSON".into());
     }
-    *state.active_bridge_root.lock().map_err(|_| "无法锁定应用状态")? = Some(root);
-    Ok(status)
-}
-
-#[tauri::command]
-fn bridge_send_command(command: serde_json::Value, state: State<'_, AppState>) -> Result<String, String> {
-    let request_id = command
-        .get("requestId")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| "桥接命令缺少 requestId".to_string())?;
-    if !valid_request_id(request_id) {
-        return Err("requestId 只能包含字母、数字、-、_ 和 .".to_string());
+    if mcp {
+        mcp::run(access)?;
+        return Ok(true);
     }
-
-    let inbox = active_bridge_root(&state)?.join("inbox");
-    fs::create_dir_all(&inbox).map_err(|error| error.to_string())?;
-    let final_path = inbox.join(format!("{request_id}.json"));
-    let temporary_path = inbox.join(format!("{request_id}.json.tmp"));
-    let payload = serde_json::to_vec_pretty(&command).map_err(|error| error.to_string())?;
-    fs::write(&temporary_path, payload).map_err(|error| error.to_string())?;
-    fs::rename(&temporary_path, &final_path).map_err(|error| error.to_string())?;
-    Ok(final_path.to_string_lossy().to_string())
-}
-
-#[tauri::command]
-fn bridge_read_status(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    let path = active_bridge_root(&state)?.join("status.json");
-    let content = fs::read_to_string(path).map_err(|error| error.to_string())?;
-    serde_json::from_str(&content).map_err(|error| error.to_string())
-}
-
-#[tauri::command]
-fn bridge_read_response(request_id: String, state: State<'_, AppState>) -> Result<Option<serde_json::Value>, String> {
-    if !valid_request_id(&request_id) {
-        return Err("requestId 只能包含字母、数字、-、_ 和 .".to_string());
+    if let Some(name) = tool {
+        mcp::once(access, &name, payload.as_deref().unwrap_or("{}"))?;
+        return Ok(true);
     }
-    let path = active_bridge_root(&state)?.join("outbox").join(format!("{request_id}.json"));
-    if !path.is_file() {
-        return Ok(None);
+    if access.ui || access.plans {
+        return Err("权限参数需搭配 --mcp 或 --call".into());
     }
-    let content = fs::read_to_string(path).map_err(|error| error.to_string())?;
-    serde_json::from_str(&content).map(Some).map_err(|error| error.to_string())
+    Ok(false)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .manage(AppState::default())
-        .plugin(tauri_plugin_opener::init())
+    match command_line() {
+        Ok(true) => return,
+        Err(e) => {
+            eprintln!("{}", json!({"error":e.to_string()}));
+            std::process::exit(1)
+        }
+        Ok(false) => (),
+    }
+    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder.manage(control::Control::default());
+    builder
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![scan_library, get_app_status, register_bridge_root, bridge_send_command, bridge_read_status, bridge_read_response])
+        .invoke_handler(tauri::generate_handler![desktop])
         .run(tauri::generate_context!())
         .expect("error while running AssetForge");
 }

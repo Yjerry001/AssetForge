@@ -11,3 +11,9 @@ src-tauri/gen/
 *.tsbuildinfo
 vite.config.js
 vite.config.d.ts
+ue/**/Binaries/
+ue/**/Intermediate/
+ue/**/Saved/
+ue/**/Config/FilterPlugin.ini
+*.sqlite*
+*.pdb

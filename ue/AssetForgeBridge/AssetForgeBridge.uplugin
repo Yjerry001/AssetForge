@@ -1,7 +1,7 @@
 {
   "FileVersion": 3,
-  "Version": 1,
-  "VersionName": "0.1.0",
+  "Version": 2,
+  "VersionName": "0.2.0",
   "FriendlyName": "AssetForge Bridge",
   "Description": "Connects AssetForge to the Unreal Editor through a version-stable file queue.",
   "Category": "Asset Management",

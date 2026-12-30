@@ -16,8 +16,8 @@ public class AssetForgeBridge : ModuleRules
         PrivateDependencyModuleNames.AddRange(new[]
         {
             "AssetTools",
+            "AssetRegistry",
             "Json",
-            "JsonUtilities",
             "Projects",
             "UnrealEd"
         });
