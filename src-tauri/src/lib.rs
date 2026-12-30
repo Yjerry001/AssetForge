@@ -12,6 +12,7 @@ const MAX_RETURNED_ASSETS: usize = 2_000;
 #[derive(Default)]
 pub struct AppState {
     pub active_library: Mutex<Option<String>>,
+    pub active_bridge_root: Mutex<Option<PathBuf>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -156,13 +157,93 @@ fn get_app_status() -> serde_json::Value {
     serde_json::json!({ "version": "0.1.0", "indexer": "ready", "mode": "local" })
 }
 
+fn valid_request_id(request_id: &str) -> bool {
+    !request_id.is_empty()
+        && request_id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.'))
+}
+
+fn active_bridge_root(state: &State<'_, AppState>) -> Result<PathBuf, String> {
+    state
+        .active_bridge_root
+        .lock()
+        .map_err(|_| "无法锁定应用状态")?
+        .clone()
+        .ok_or_else(|| "尚未注册 UE 桥接目录".to_string())
+}
+
+#[tauri::command]
+fn register_bridge_root(bridge_root: String, state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let root = PathBuf::from(&bridge_root)
+        .canonicalize()
+        .map_err(|error| format!("桥接目录不可访问: {error}"))?;
+    let is_expected_name = root.file_name().and_then(|value| value.to_str()) == Some("AssetForgeBridge");
+    let is_saved_child = root.parent().and_then(Path::file_name).and_then(|value| value.to_str()) == Some("Saved");
+    if !is_expected_name || !is_saved_child || !root.join("status.json").is_file() {
+        return Err("请选择 UE 项目 Saved/AssetForgeBridge 目录，并确认插件已经启动".to_string());
+    }
+    let status: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(root.join("status.json")).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+    let has_bridge_identity = status.get("bridgeVersion").and_then(serde_json::Value::as_str).is_some()
+        && status.get("engineVersion").and_then(serde_json::Value::as_str).is_some()
+        && status.get("projectDirectory").and_then(serde_json::Value::as_str).is_some();
+    if !has_bridge_identity {
+        return Err("status.json 不是 AssetForge UE 桥接器生成的文件".to_string());
+    }
+    *state.active_bridge_root.lock().map_err(|_| "无法锁定应用状态")? = Some(root);
+    Ok(status)
+}
+
+#[tauri::command]
+fn bridge_send_command(command: serde_json::Value, state: State<'_, AppState>) -> Result<String, String> {
+    let request_id = command
+        .get("requestId")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "桥接命令缺少 requestId".to_string())?;
+    if !valid_request_id(request_id) {
+        return Err("requestId 只能包含字母、数字、-、_ 和 .".to_string());
+    }
+
+    let inbox = active_bridge_root(&state)?.join("inbox");
+    fs::create_dir_all(&inbox).map_err(|error| error.to_string())?;
+    let final_path = inbox.join(format!("{request_id}.json"));
+    let temporary_path = inbox.join(format!("{request_id}.json.tmp"));
+    let payload = serde_json::to_vec_pretty(&command).map_err(|error| error.to_string())?;
+    fs::write(&temporary_path, payload).map_err(|error| error.to_string())?;
+    fs::rename(&temporary_path, &final_path).map_err(|error| error.to_string())?;
+    Ok(final_path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn bridge_read_status(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let path = active_bridge_root(&state)?.join("status.json");
+    let content = fs::read_to_string(path).map_err(|error| error.to_string())?;
+    serde_json::from_str(&content).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn bridge_read_response(request_id: String, state: State<'_, AppState>) -> Result<Option<serde_json::Value>, String> {
+    if !valid_request_id(&request_id) {
+        return Err("requestId 只能包含字母、数字、-、_ 和 .".to_string());
+    }
+    let path = active_bridge_root(&state)?.join("outbox").join(format!("{request_id}.json"));
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let content = fs::read_to_string(path).map_err(|error| error.to_string())?;
+    serde_json::from_str(&content).map(Some).map_err(|error| error.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState::default())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![scan_library, get_app_status])
+        .invoke_handler(tauri::generate_handler![scan_library, get_app_status, register_bridge_root, bridge_send_command, bridge_read_status, bridge_read_response])
         .run(tauri::generate_context!())
         .expect("error while running AssetForge");
 }

@@ -1,5 +1,5 @@
 import { convertFileSrc, invoke } from '@tauri-apps/api/core'
-import { open as openDirectory } from '@tauri-apps/plugin-dialog'
+import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
@@ -8,6 +8,7 @@ import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js'
 import { Activity, AlertTriangle, Box, ChevronDown, CircleHelp, Database, FolderOpen, Grid2X2, Image, Layers3, LayoutDashboard, ListFilter, LoaderCircle, Plus, Search, Settings2, Sparkles, Tag, UploadCloud } from 'lucide-react'
 import { assets as mockAssets, libraries as mockLibraries } from './lib/mockData'
 import type { Asset, AssetKind, Library } from './lib/types'
+import { createBridgeRequestId, registerBridgeRoot, sendBridgeCommand } from './lib/bridge'
 import './styles.css'
 
 const kindLabels: Record<AssetKind, string> = { static_mesh: '静态网格', material: '材质', texture: '纹理', environment: '环境' }
@@ -40,6 +41,8 @@ function App() {
   const [view, setView] = useState<'grid' | 'list'>('grid')
   const [scanState, setScanState] = useState<'idle' | 'scanning' | 'error'>('idle')
   const [scanMessage, setScanMessage] = useState('')
+  const [bridgeRoot, setBridgeRoot] = useState('')
+  const [bridgeMessage, setBridgeMessage] = useState('')
 
   const activeLibrary = libraryItems.find((library) => library.id === selectedLibrary) ?? libraryItems[0]
   const selectedAsset = assetItems.find((asset) => asset.id === selectedAssetId) ?? assetItems[0] ?? mockAssets[0]
@@ -71,7 +74,7 @@ function App() {
   }
 
   async function handleAddLibrary() {
-    const selected = await openDirectory({ directory: true, multiple: false, title: '选择要管理的资产库目录' })
+    const selected = await openDialog({ directory: true, multiple: false, title: '选择要管理的资产库目录' })
     if (!selected || Array.isArray(selected)) return
     const root = selected
     const name = root.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'Local Library'
@@ -88,6 +91,54 @@ function App() {
     else void handleAddLibrary()
   }
 
+  async function handleConnectBridge() {
+    const selected = await openDialog({ directory: true, multiple: false, title: '选择 UE 项目的 Saved/AssetForgeBridge 目录' })
+    if (!selected || Array.isArray(selected)) return
+    try {
+      const status = await registerBridgeRoot(selected)
+      setBridgeRoot(selected)
+      setBridgeMessage(`已连接 UE ${String(status.engineVersion ?? '')}`.trim())
+    } catch (error) {
+      setBridgeMessage(`UE 连接失败：${String(error)}`)
+    }
+  }
+
+  async function handleImportAsset() {
+    if (!bridgeRoot) {
+      await handleConnectBridge()
+      return
+    }
+    const selected = await openDialog({ multiple: true, title: '选择要导入 UE 的资产', filters: [{ name: '3D 与纹理资产', extensions: ['fbx', 'obj', 'glb', 'gltf', 'png', 'jpg', 'jpeg', 'tga'] }] })
+    if (!selected || !Array.isArray(selected) || selected.length === 0) return
+    const destinationPath = window.prompt('输入 UE 内容目录', '/Game/AssetForge')
+    if (!destinationPath?.startsWith('/Game')) return
+    try {
+      const requestId = createBridgeRequestId('import')
+      await sendBridgeCommand({ schemaVersion: '1', requestId, operation: 'import', sourceFiles: selected, destinationPath, save: true, replaceExisting: false })
+      setBridgeMessage(`导入任务已发送：${selected.length} 个文件`)
+    } catch (error) {
+      setBridgeMessage(`导入任务失败：${String(error)}`)
+    }
+  }
+
+  async function handleExportAsset() {
+    if (!bridgeRoot) {
+      await handleConnectBridge()
+      return
+    }
+    const assetPath = window.prompt('输入 UE 资产路径', '/Game/AssetForge/Asset')
+    if (!assetPath?.startsWith('/Game')) return
+    const selected = await openDialog({ directory: true, multiple: false, title: '选择导出目录' })
+    if (!selected || Array.isArray(selected)) return
+    try {
+      const requestId = createBridgeRequestId('export')
+      await sendBridgeCommand({ schemaVersion: '1', requestId, operation: 'export', assetPaths: [assetPath], exportPath: selected })
+      setBridgeMessage('导出任务已发送')
+    } catch (error) {
+      setBridgeMessage(`导出任务失败：${String(error)}`)
+    }
+  }
+
   return <div className="app-shell">
     <aside className="sidebar">
       <div className="brand"><div className="brand-mark"><Sparkles size={17} /></div><span>AssetForge</span><small>0.1</small></div>
@@ -98,10 +149,11 @@ function App() {
       <div className="sidebar-bottom"><button className="nav-item"><Settings2 size={17} />设置</button><button className="nav-item"><CircleHelp size={17} />帮助与反馈</button><div className="storage-meter"><div className="storage-header"><span>本地缓存</span><span>42%</span></div><div className="meter"><span /></div><small>8.4 GB / 20 GB</small></div></div>
     </aside>
     <main className="main-content">
-      <header className="topbar"><div className="breadcrumbs"><span>资产库</span><ChevronDown size={14} /><strong>{activeLibrary?.name}</strong></div><div className="topbar-actions"><button className="secondary-button"><UploadCloud size={16} />导入资产</button><button className="primary-button" onClick={handleAddLibrary}><Plus size={16} />添加资产库</button><div className="avatar">YJ</div></div></header>
+      <header className="topbar"><div className="breadcrumbs"><span>资产库</span><ChevronDown size={14} /><strong>{activeLibrary?.name}</strong></div><div className="topbar-actions"><button className="secondary-button" onClick={handleConnectBridge}><UploadCloud size={16} />{bridgeRoot ? 'UE 已连接' : '连接 UE'}</button><button className="secondary-button" onClick={handleImportAsset}><UploadCloud size={16} />导入 UE</button><button className="secondary-button" onClick={handleExportAsset}><FolderOpen size={16} />导出 UE</button><button className="primary-button" onClick={handleAddLibrary}><Plus size={16} />添加资产库</button><div className="avatar">YJ</div></div></header>
       <div className="content-wrap">
         <section className="page-heading"><div><div className="eyebrow">ASSET LIBRARY / LOCAL INDEX</div><h1>资产总览</h1><p>{activeLibrary?.path || '未选择本地目录'} · 连接本地目录后显示真实索引</p></div><button className="scan-button" onClick={handleScan} disabled={scanState === 'scanning'}>{scanState === 'scanning' ? <LoaderCircle className="spin" size={16} /> : <LoaderCircle size={16} />}扫描变更</button></section>
         {scanMessage && <div className={`scan-message ${scanState === 'error' ? 'scan-error' : ''}`}>{scanMessage}</div>}
+        {bridgeMessage && <div className="scan-message">{bridgeMessage}</div>}
         <section className="stats-row"><div className="stat-card"><div className="stat-icon blue"><Box size={18} /></div><div><span>总资产</span><strong>{assetItems.length.toLocaleString()}</strong><small className="positive">实时索引</small></div></div><div className="stat-card"><div className="stat-icon purple"><Layers3 size={18} /></div><div><span>已生成预览</span><strong>{assetItems.filter((asset) => asset.status === 'indexed').length.toLocaleString()}</strong><small>{assetItems.length ? '基础元数据已读取' : '等待扫描'}</small></div></div><div className="stat-card"><div className="stat-icon amber"><AlertTriangle size={18} /></div><div><span>需要关注</span><strong>{assetItems.filter((asset) => asset.status === 'warning').length.toLocaleString()}</strong><small className="warning">文件检查</small></div></div><div className="stat-card"><div className="stat-icon green"><Activity size={18} /></div><div><span>索引状态</span><strong className="ready-text">{scanState === 'scanning' ? '扫描中' : '已就绪'}</strong><small>{scanMessage || '可连接本地目录'}</small></div></div></section>
         <section className="toolbar"><div className="search-box"><Search size={17} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索资产名称、标签或依赖..." /><kbd>⌘ K</kbd></div><div className="filter-group"><button className={`filter-button ${kind === 'all' ? 'active' : ''}`} onClick={() => setKind('all')}>全部 <span>{assetItems.length.toLocaleString()}</span></button>{(Object.keys(kindLabels) as AssetKind[]).slice(0, 3).map((assetKind) => <button key={assetKind} className={`filter-button ${kind === assetKind ? 'active' : ''}`} onClick={() => setKind(assetKind)}>{kindLabels[assetKind]}</button>)}<button className="filter-icon-button"><ListFilter size={16} /></button></div><div className="view-switch"><button className={view === 'grid' ? 'active' : ''} onClick={() => setView('grid')}><Grid2X2 size={15} /></button><button className={view === 'list' ? 'active' : ''} onClick={() => setView('list')}><ListFilter size={15} /></button></div></section>
         <section className={view === 'grid' ? 'asset-grid' : 'asset-list'}>{filteredAssets.map((asset) => <AssetCard key={asset.id} asset={asset} selected={selectedAsset.id === asset.id} onSelect={() => setSelectedAssetId(asset.id)} view={view} />)}</section>
