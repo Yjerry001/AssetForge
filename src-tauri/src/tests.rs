@@ -10,6 +10,112 @@ struct Fixture {
     project: String,
 }
 
+// Exercise deletion only on copies in a temporary library. Use two exported
+// meshes which share the same set of maps, plus an independent duplicate.
+#[test]
+#[ignore]
+fn isolated_shared_mesh_recycle_and_restore() -> Af<()> {
+    let sample = catalog::directory(Path::new(&std::env::var("ASSETFORGE_TEST_BATCH")?))?;
+    let manifest = ue_index::read_manifest(&sample)?;
+    let meshes: Vec<_> = manifest["assets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| {
+            a["kind"] == "static_mesh" && a["textures"].as_array().is_some_and(|v| !v.is_empty())
+        })
+        .take(2)
+        .collect();
+    assert_eq!(meshes.len(), 2);
+    let maps = meshes[0]["textures"].as_array().unwrap();
+    assert!(maps
+        .iter()
+        .all(|m| meshes[1]["textures"].as_array().unwrap().contains(m)));
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("test-library");
+    fs::create_dir(&root)?;
+    for entry in meshes
+        .iter()
+        .map(|m| &m["libraryRelative"])
+        .chain(maps.iter())
+    {
+        let name = entry.as_str().filter(|s| ue_index::relative(s)).unwrap();
+        let src = catalog::checked_child(&sample, Path::new(name))?;
+        let dest = root.join(name);
+        fs::create_dir_all(dest.parent().unwrap())?;
+        fs::copy(src, dest)?;
+    }
+    fs::write(root.join(ue_index::MANIFEST), manifest.to_string())?;
+    let db_path = temp.path().join("test.sqlite");
+    let mut db = catalog::open(&db_path)?;
+    let scan = catalog::scan(&mut db, &root)?;
+    assert_eq!(scan["count"], 2);
+    let results = catalog::search(&db, &json!({}))?;
+    let a = string(&results["assets"][0], "id")?;
+    let b = string(&results["assets"][1], "id")?;
+    let linked = catalog::textures(&db, a)?;
+    assert_eq!(linked.as_array().unwrap().len(), maps.len());
+    let shared = string(&linked[0], "id")?;
+    let relative = string(&linked[0], "relativePath")?;
+    let duplicate = root
+        .join("Other")
+        .join(Path::new(relative).file_name().unwrap());
+    fs::create_dir(root.join("Other"))?;
+    fs::copy(root.join(relative), &duplicate)?;
+    catalog::scan(&mut db, &root)?;
+    let single = catalog::search(&db, &json!({"kind":"texture"}))?;
+    assert_eq!(single["total"], 1);
+    let standalone = string(&single["assets"][0], "id")?;
+    assert_ne!(standalone, shared);
+    assert!(catalog::delete_assets(&mut db, &json!({"assetIds":[shared]})).is_err());
+    let check = catalog::delete_candidates(&db, &json!({"assetIds":[a]}))?;
+    assert!(check["textures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|t| t["removable"] == false));
+    let first = catalog::delete_assets(&mut db, &json!({"assetIds":[a],"deleteTextures":true}))?;
+    assert_eq!(first["deleted"], 1);
+    assert_eq!(first["keptTextures"], maps.len());
+    let second = catalog::delete_assets(&mut db, &json!({"assetIds":[b]}))?;
+    assert_eq!(second["deleted"], 1);
+    assert_eq!(
+        catalog::search(&db, &json!({"kind":"texture"}))?["total"],
+        maps.len() + 1
+    );
+    drop(db);
+    let mut db = catalog::open(&db_path)?;
+    for (result, asset) in [
+        (&first, &results["assets"][0]),
+        (&second, &results["assets"][1]),
+    ] {
+        let rel = string(asset, "relativePath")?;
+        let trash = Path::new(string(result, "trashFolder")?);
+        assert!(trash.starts_with(catalog::directory(&root)?.join(".assetforge/trash")));
+        assert!(!root.join(rel).exists());
+        fs::rename(trash.join(rel), root.join(rel))?;
+    }
+    catalog::scan(&mut db, &root)?;
+    assert_eq!(catalog::get(&db, a)?.texture_count, maps.len());
+    assert_eq!(catalog::get(&db, b)?.texture_count, maps.len());
+    assert_eq!(catalog::textures(&db, a)?[0]["id"], shared);
+    let both = catalog::delete_candidates(&db, &json!({"assetIds":[a,b]}))?;
+    assert!(both["textures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|t| t["removable"] == true));
+    let all = catalog::delete_assets(&mut db, &json!({"assetIds":[a,b],"deleteTextures":true}))?;
+    assert_eq!(all["deleted"], maps.len() + 2);
+    catalog::scan(&mut db, &root)?;
+    assert_eq!(catalog::search(&db, &json!({}))?["total"], 1);
+    assert_eq!(
+        catalog::file(&db, &catalog::get(&db, standalone)?)?,
+        dunce::canonicalize(duplicate)?
+    );
+    Ok(())
+}
+
 #[test]
 fn classify_nested_exports_rescan_and_keep_native_packages_out_of_imports() -> Af<()> {
     let mut f = data()?;
