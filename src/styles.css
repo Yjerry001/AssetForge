@@ -13,6 +13,7 @@
   --primary: #7355db;
   --tint: #28233e;
   --green: #72dbb1;
+  --title-height: 52px;
 }
 * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: #363b4b transparent }
 body, h1, h2, h3, h4, p, dl, dd { margin: 0 }
@@ -50,9 +51,9 @@ input[type=checkbox] { accent-color: var(--primary) }
 .search:focus-within { border-color: var(--lavender) }
 .search input:not([type=checkbox]) { padding: 0; border: 0; background: transparent; color: #eff1fa; outline: 0 }
 .search svg { width: 17px; height: 17px }
-.row, .section-heading, .heading, .toolbar, .topbar, .breadcrumb, .selection, .pagination { display: flex; align-items: center; gap: 9px }
+.row, .section-heading, .heading, .toolbar, .selection, .pagination { display: flex; align-items: center; gap: 9px }
 .wrap { flex-wrap: wrap }
-.section-heading, .heading, .toolbar, .topbar, .selection, .pagination { justify-content: space-between }
+.section-heading, .heading, .toolbar, .selection, .pagination { justify-content: space-between }
 .heading { margin: 0 0 23px; gap: 16px }
 .heading > div:first-child { min-width: 0 }
 .heading p { font-size: 13px; margin-top: 5px }
@@ -62,13 +63,11 @@ input[type=checkbox] { accent-color: var(--primary) }
 @keyframes spin { to { transform: rotate(360deg) } }
 .shell {
   display: grid; grid-template-columns: clamp(198px,16vw,238px) minmax(0,1fr) clamp(294px,24vw,402px);
-  grid-template-rows: 66px minmax(0,1fr); height: 100dvh; overflow: hidden
+  grid-template-rows: var(--title-height) minmax(0,1fr); height: 100dvh; overflow: hidden
 }
 .shell.single { grid-template-columns: clamp(198px,16vw,238px) minmax(0,1fr) }
 .sidebar, .inspector { background: var(--panel); min-width: 0 }
-.sidebar { grid-row: 1/-1; padding: 0 14px; border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0 }
-.brand { display: flex; gap: 11px; align-items: center; padding: 0 9px; height: 66px; flex-shrink: 0; letter-spacing: -.75px; font-size: 21px; font-weight: 670 }
-.logo { display: grid; place-items: center; border: 1px solid #9984ea; border-radius: 9px; background: linear-gradient(145deg,#a997ff,#6240c6); color: #fff; width: 32px; height: 32px }
+.sidebar { grid-row: 2; padding: 0 14px; border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0 }
 .sidebar nav { display: grid; gap: 5px; padding: 21px 0 20px; border-bottom: 1px solid var(--line) }
 .sidebar button:not(.icon) { width: 100%; background: transparent; border-color: transparent; padding: 10px 12px; gap: 11px; color: #aeb6c7; justify-content: flex-start; text-align: left }
 .sidebar button:not(:disabled):hover { background: #202431; color: #fff }
@@ -84,11 +83,97 @@ input[type=checkbox] { accent-color: var(--primary) }
 .connection > small { display: block; padding: 10px 12px 0; color: #868fa4; font-size: 11px }
 .dot { width: 8px; height: 8px; background: #6e7586; border-radius: 50%; flex: none }
 .dot.online { background: var(--green); box-shadow: 0 0 0 4px #72dbb114 }
-.topbar { grid-column: 2/-1; background: #14161d; border-bottom: 1px solid var(--line); padding: 0 26px }
-.breadcrumb { color: var(--muted); font-size: 13px }
-.breadcrumb strong { color: #e4e7f2 }
-.topbar .row { gap: 12px }
-.topbar .row > button:first-child svg, .eyebrow { color: var(--lavender) }
+.titlebar {
+  grid-column: 1 / -1;
+  height: var(--title-height);
+  display: grid;
+  grid-template-columns: minmax(0,1fr) clamp(230px, 24vw, 410px) minmax(0,1fr);
+  align-items: center;
+  gap: 24px;
+  background: linear-gradient(110deg,#1d1d2b 0%,#171923 30%,#171923 72%,#191b25 100%);
+  border-bottom: 1px solid #303342;
+  color: #e7e9f4;
+  user-select: none;
+  cursor: default;
+}
+.titlebar[data-focused="false"] { background: #161820 }
+.titlebar[data-focused="false"] .title-context { opacity: .82 }
+.title-context, .wordmark, .title-actions, .window-buttons {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  height: 100%;
+}
+.title-context { gap: 9px; padding-left: 21px; white-space: nowrap; font-size: 13px }
+.wordmark { flex: none; gap: 9px; font-size: 19px; font-weight: 650; letter-spacing: -.7px; color: #f4f2ff }
+.wordmark::after, .window-buttons::before {
+  content: "";
+  flex: 0 0 1px;
+  height: 18px;
+  background: #363949;
+}
+.wordmark::after { margin: 0 9px 0 13px }
+.title-context strong { font-size: 13px; font-weight: 500; text-overflow: ellipsis; overflow: hidden }
+.title-context > svg { color: #737a92 }
+.title-context > span { color: #a1a9bd; min-width: 0; overflow: hidden; text-overflow: ellipsis }
+.title-context:has(>span) strong { flex-shrink: 0 }
+.titlebar button { min-height: 0 }
+.titlebar .command-trigger {
+  width: 100%;
+  height: 32px;
+  justify-content: flex-start;
+  background: #10121a;
+  color: #bfc6d9;
+  gap: 10px;
+  padding: 0 7px 0 12px;
+  border-color: #373b4e;
+  box-shadow: inset 0 1px 3px #0002;
+  font-size: 12px;
+}
+.titlebar .command-trigger:not(:disabled):hover { background: #222336; color: #eeeaff; border-color: #61568a }
+.command-trigger kbd { margin-left: auto }
+.command-trigger svg, .eyebrow { color: var(--lavender) }
+.title-actions { justify-content: flex-end; gap: 19px }
+.titlebar .add-library { gap: 6px; padding: 0 12px; height: 31px; font-size: 12px; border-radius: 7px }
+.title-actions > button:last-child { margin-right: 19px }
+.window-buttons { position: relative; flex: none }
+.window-buttons::before { margin-right: 8px }
+/* Keep the top edge and the upper-right corner clickable when maximized. */
+.window-buttons button {
+  width: 44px;
+  height: 100%;
+  padding: 0;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  color: #bbc2d5;
+  cursor: default;
+}
+.window-buttons button:focus-visible { outline-offset: -4px }
+.window-buttons button svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.35 }
+.window-buttons button:not(:disabled):hover { color: #fff; background: #353949 }
+.window-buttons button[data-action="close"]:not(:disabled):hover { background: #cb3b51 }
+.window-buttons button:active { opacity: .76 }
+.window-error { position: absolute; top: 100%; right: 8px; min-width: max-content; font-size: 12px; color: #ffc7cf; background: #471e28; border-radius: 6px; padding: 7px 11px; z-index: 5 }
+.titlebar.dialog-titlebar { position: fixed; inset: 0 0 auto; grid-template-columns: minmax(0,1fr) auto; z-index: 3 }
+@media (max-width: 1160px) {
+  .titlebar { gap: 16px; grid-template-columns: minmax(0,1fr) 230px minmax(0,1fr) }
+  .title-context { padding-left: 16px }
+  .title-actions { gap: 12px }
+}
+@media (max-width: 886px) {
+  .titlebar { grid-template-columns: minmax(0,1fr) auto auto; gap: 12px }
+  .titlebar .command-trigger { padding: 0 11px }
+  .command-trigger kbd, .title-context > span, .title-context > svg { display: none }
+}
+@media (max-width: 690px) {
+  .wordmark::after, .title-context > strong, .title-actions > .add-library { display: none }
+}
+@media (forced-colors: active) {
+  .titlebar button { border: 1px solid ButtonText }
+  .titlebar button:hover { color: HighlightText; background: Highlight; forced-color-adjust: none }
+  .window-buttons button svg { stroke: currentColor }
+}
 kbd { padding: 1px 6px; border-radius: 5px; background: #ffffff09; color: #abb4ca; border: 1px solid #3a3f4e; font: 11px "Segoe UI",sans-serif }
 main, .inspector { overflow: auto; min-width: 0; padding: 26px 26px 42px }
 .single main { padding-inline: max(40px,calc(50% - 530px)); padding-top: 34px }
@@ -190,7 +275,8 @@ summary { cursor: pointer; color: #c3b9ff; font: 13px/1.7 Consolas, "Microsoft Y
 code, pre { color: #c4cce0; font: 13px/1.6 Consolas,"Microsoft YaHei UI",monospace; overflow-wrap: anywhere; white-space: pre-wrap; user-select: text }
 pre { max-height: 36vh; overflow: auto; background: #0d1015; padding: 14px; border-radius: 7px; margin: 13px 0 }
 /* Native modal dialogs */
-dialog { border: 1px solid #373d4b; padding: 0; border-radius: 16px; width: min(550px,90vw); background: var(--panel); color: inherit; max-height: 87vh; box-shadow: 0 20px 90px #0009 }
+dialog { border: 1px solid #373d4b; padding: 0; border-radius: 16px; width: min(550px,90vw); background: var(--panel); color: inherit; max-height: calc(100dvh - var(--title-height) - 56px); box-shadow: 0 20px 90px #0009 }
+dialog:has(.dialog-titlebar) { top: var(--title-height) }
 dialog::backdrop { background: #04060ab8; backdrop-filter: blur(3px) }
 .modal-inner { padding: 22px 24px }
 .modal-inner header, .modal-inner footer { display: flex; align-items: center; justify-content: space-between; gap: 10px }

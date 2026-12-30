@@ -7,6 +7,7 @@ import type { Asset, AssetKind, Binding, Overview, Plan, PlanOp, Tool } from './
 import type { Intent } from './lib/aiCommands'
 import { AgentView, CommandPalette, Modal, PlanForm, PlanReview, Timeline, UnrealView } from './components/Workspace'
 import Preview, { useThumbnails, type Viewer } from './components/Preview'
+import TitleBar from './components/TitleBar'
 import './styles.css'
 
 const pages = [
@@ -329,8 +330,10 @@ export default function App(){
 
   const active=pages.find(p=>p.key===page)!
   return <div className={'shell '+(page==='assets'?'':'single')}>
+    <TitleBar page={active.label} busy={blocked}
+      context={page==='assets'?library?.name:page==='ue'?project?.name:undefined}
+      openCommands={()=>setPalette(true)} addLibrary={()=>scan(true)}/>
     <aside className="sidebar">
-      <div className="brand"><span className="logo"><Boxes size={21}/></span>AssetForge</div>
       <nav aria-label="工作区">
         {pages.map(p=><button key={p.key} className={page===p.key?'active':''} onClick={()=>setPage(p.key)}>
           <p.icon/>{p.label}{p.key==='plans'&&waiting>0&&<samp>{waiting}</samp>}
@@ -349,13 +352,6 @@ export default function App(){
         <small>AssetForge · v{data.version}</small>
       </div>
     </aside>
-    <header className="topbar">
-      <div className="breadcrumb">工作区 <ChevronRight size={14}/><strong>{active.label}</strong></div>
-      <div className="row">
-        <button onClick={()=>setPalette(true)}><Sparkles/>AI 命令<kbd>Ctrl K</kbd></button>
-        <button className="primary" disabled={blocked} onClick={()=>scan(true)}><FolderPlus/>添加资产库</button>
-      </div>
-    </header>
     <main>
       {(busy||message||error)&&<div role="status" className={'notice '+(error?'error':'')}>
         {busy?<LoaderCircle className="spin"/>:error?<CircleAlert/>:<Check/>}<span>{busy||error||message}</span>

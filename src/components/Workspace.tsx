@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { ArrowRight, Check, ChevronRight, CircleCheck, ClipboardCopy, FileBox, FolderOpen, History, Plug, RefreshCw, Search, Sparkles, X } from 'lucide-react'
 import { actions, desktop, size, states, time, toolNames } from '../lib/bridge'
 import { examples, parseCommand, type Intent } from '../lib/aiCommands'
+import { DialogTitleBar } from './TitleBar'
 import type { Asset, Overview, Plan, PlanOp, Project, Tool, UnrealObject } from '../lib/types'
 
 type Props = { close: () => void }
@@ -12,10 +13,11 @@ export function Modal({title, children, close, wide}: Props & {title: string, ch
     node.showModal()
     return () => node.close()
   }, [])
-  return <dialog className={wide ? 'wide' : ''} ref={dialog} onCancel={e=>{e.preventDefault();close()}}
+  return <dialog className={wide ? 'wide' : ''} ref={dialog} aria-label={title} onCancel={e=>{e.preventDefault();close()}}
     onClick={e => { if (e.target === dialog.current) close() }}>
     <div className="modal-inner"><header><h2>{title}</h2><button className="icon" aria-label="关闭" onClick={close}><X size={17}/></button></header>
     {children}</div>
+    <DialogTitleBar title={title}/>
   </dialog>
 }
 
