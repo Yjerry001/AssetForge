@@ -89,11 +89,16 @@ export default function App(){
     void refresh().catch(e=>setError(String(e)))
     void desktop<Tool[]>('tools').then(setTools).catch(e=>setError(String(e)))
     const timer=setInterval(()=>{if(!document.hidden)void refresh().catch(e=>setError(String(e)))},5500)
-    const open=(e:KeyboardEvent)=>{
+    const open=()=>{
+      setPalette(true)
+    }
+    const shortcut=(e:KeyboardEvent)=>{
       if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'&&!document.querySelector('dialog[open]')){e.preventDefault();setPalette(true)}
     }
-    window.addEventListener('keydown',open)
-    return ()=>{clearInterval(timer);window.removeEventListener('keydown',open)}
+    window.addEventListener('keydown',shortcut)
+    window.addEventListener('assetforge-open-command',open)
+    if((window as Window & {__assetforgeOpenCommand?:boolean}).__assetforgeOpenCommand) open()
+    return ()=>{clearInterval(timer);window.removeEventListener('keydown',shortcut);window.removeEventListener('assetforge-open-command',open)}
   },[refresh])
   useEffect(()=>{
     if(!library){setAssets([]);setTotal(0);return}

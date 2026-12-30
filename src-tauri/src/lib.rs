@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use std::{
     fs,
     path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Manager};
@@ -19,6 +20,7 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 
 type Af<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 static PROFILE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static OPEN_COMMAND: AtomicBool = AtomicBool::new(false);
 
 fn now() -> i64 {
     SystemTime::now()
@@ -179,6 +181,7 @@ fn command_line() -> Af<bool> {
             "--mcp" => mcp = true,
             "--allow-ui" => access.ui = true,
             "--allow-plans" => access.plans = true,
+            "--open-command" => OPEN_COMMAND.store(true, Ordering::Relaxed),
             "--call" => tool = Some(args.next().ok_or("缺少工具名称")?),
             "--args" => payload = Some(args.next().ok_or("缺少 JSON 参数")?),
             "--profile" => {
@@ -227,9 +230,17 @@ pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(windows)]
     let builder = builder.manage(control::Control::default());
+    let open_command = OPEN_COMMAND.load(Ordering::Relaxed);
     builder
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![desktop])
+        .on_page_load(move |webview, payload| {
+            if open_command && payload.event() == tauri::webview::PageLoadEvent::Finished {
+                let _ = webview.eval(
+                    "window.__assetforgeOpenCommand=true;window.dispatchEvent(new Event('assetforge-open-command'))",
+                );
+            }
+        })
         .run(tauri::generate_context!())
         .expect("error while running AssetForge");
 }

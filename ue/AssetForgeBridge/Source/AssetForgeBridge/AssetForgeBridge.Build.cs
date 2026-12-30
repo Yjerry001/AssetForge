@@ -17,8 +17,13 @@ public class AssetForgeBridge : ModuleRules
         {
             "AssetTools",
             "AssetRegistry",
+            "ContentBrowser",
+            "DesktopPlatform",
             "Json",
             "Projects",
+            "Slate",
+            "SlateCore",
+            "ToolMenus",
             "UnrealEd"
         });
     }
