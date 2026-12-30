@@ -1,9 +1,9 @@
 import type { Asset, Library } from './types'
 
 export const libraries: Library[] = [
-  { id: 'library-environment', name: 'Environment Library', path: 'D:/Assets/Environment', count: 1284, status: 'ready' },
-  { id: 'library-materials', name: 'Materials', path: 'D:/Assets/Materials', count: 642, status: 'ready' },
-  { id: 'library-inbox', name: 'Inbox / New', path: 'D:/Assets/Inbox', count: 37, status: 'scanning' },
+  { id: 'library-environment', name: 'Environment Library', path: '', kind: 'local', count: 1284, status: 'ready' },
+  { id: 'library-materials', name: 'Materials', path: '', kind: 'local', count: 642, status: 'ready' },
+  { id: 'library-inbox', name: 'Inbox / New', path: '', kind: 'local', count: 37, status: 'ready' },
 ]
 
 export const assets: Asset[] = [

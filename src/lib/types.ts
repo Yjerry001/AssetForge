@@ -14,12 +14,14 @@ export type Asset = {
   status: 'indexed' | 'needs-preview' | 'warning'
   description: string
   dependencies: string[]
+  sourcePath?: string
 }
 
 export type Library = {
   id: string
   name: string
   path: string
+  kind?: 'local' | 'cloud'
   count: number
   status: 'ready' | 'scanning'
 }

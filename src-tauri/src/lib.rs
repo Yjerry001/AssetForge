@@ -5,7 +5,7 @@ use std::{
     sync::Mutex,
     time::UNIX_EPOCH,
 };
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
 const MAX_RETURNED_ASSETS: usize = 2_000;
 
@@ -20,6 +20,7 @@ pub struct IndexedFile {
     pub id: String,
     pub name: String,
     pub relative_path: String,
+    pub source_path: String,
     pub size: u64,
     pub modified_at: u64,
     pub kind: String,
@@ -37,11 +38,14 @@ pub struct ScanSummary {
 }
 
 #[tauri::command]
-fn scan_library(root: String, state: State<'_, AppState>) -> Result<ScanSummary, String> {
+fn scan_library(root: String, app: AppHandle, state: State<'_, AppState>) -> Result<ScanSummary, String> {
     let root_path = PathBuf::from(&root);
     if !root_path.is_dir() {
         return Err(format!("存储根目录不存在或不是目录: {root}"));
     }
+    app.asset_protocol_scope()
+        .allow_directory(&root_path, true)
+        .map_err(|error| format!("无法授权预览目录: {error}"))?;
 
     let mut assets = Vec::new();
     let mut files_found = 0usize;
@@ -105,6 +109,7 @@ fn walk_directory(
                 .unwrap_or("Untitled")
                 .to_string(),
             relative_path,
+            source_path: path.to_string_lossy().to_string(),
             size: metadata.len(),
             modified_at,
             kind: kind.to_string(),
@@ -156,9 +161,8 @@ pub fn run() {
     tauri::Builder::default()
         .manage(AppState::default())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![scan_library, get_app_status])
         .run(tauri::generate_context!())
         .expect("error while running AssetForge");
 }
-
-
