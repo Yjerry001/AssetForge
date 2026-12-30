@@ -47,6 +47,36 @@ fn args(f: &Fixture) -> Value {
 }
 
 #[test]
+fn concurrent_first_open_initializes_the_catalog() -> Af<()> {
+    let root = tempfile::tempdir()?;
+    for attempt in 0..4 {
+        let path = root.path().join(format!("fresh-{attempt}.sqlite"));
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| -> Af<()> {
+            let workers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| -> Af<()> {
+                        start.wait();
+                        let db = catalog::open(&path)?;
+                        let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+                        assert_eq!(mode, "wal");
+                        let keys: bool = db.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+                        assert!(keys);
+                        assert_eq!(catalog::libraries(&db, true)?, json!([]));
+                        Ok(())
+                    })
+                })
+                .collect();
+            for worker in workers {
+                worker.join().expect("catalog worker panicked")?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn ui_permissions_and_command_validation_are_independent() -> Af<()> {
     let f = data()?;
     let ui = mcp::Access {

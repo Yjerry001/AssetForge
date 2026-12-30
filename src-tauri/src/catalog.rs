@@ -8,15 +8,28 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    time::{Duration, UNIX_EPOCH},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 pub fn open(path: &Path) -> Af<Connection> {
     let db = Connection::open(path)?;
-    db.busy_timeout(Duration::from_secs(8))?;
+    let timeout = Duration::from_secs(8);
+    db.busy_timeout(timeout)?;
+    // Concurrent first opens can both hold read locks. SQLite may return BUSY
+    // immediately when upgrading to WAL, bypassing the normal busy handler.
+    let started = Instant::now();
+    let mut delay = Duration::from_millis(5);
+    while let Err(err) = db.execute_batch("PRAGMA journal_mode=WAL;") {
+        if err.sqlite_error_code() != Some(rusqlite::ErrorCode::DatabaseBusy)
+            || started.elapsed() >= timeout
+        {
+            return Err(err.into());
+        }
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_millis(100));
+    }
     db.execute_batch(
-        "PRAGMA journal_mode=WAL;
-         PRAGMA foreign_keys=ON;
+        "PRAGMA foreign_keys=ON;
          CREATE TABLE IF NOT EXISTS libraries (
             id TEXT PRIMARY KEY, name TEXT NOT NULL, root TEXT NOT NULL UNIQUE, scanned INTEGER DEFAULT 0);
          CREATE TABLE IF NOT EXISTS assets (

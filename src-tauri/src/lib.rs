@@ -55,6 +55,16 @@ fn dispatch(app: &AppHandle, action: &str, args: &Value) -> Af<Value> {
     if action == "control_reply" {
         return control::reply(app, args);
     }
+    // Tool metadata is static and requested alongside the first catalog read.
+    if action == "tools" {
+        let mut tools = mcp::tools(true);
+        #[cfg(windows)]
+        for mut tool in control::tools() {
+            tool["desktop"] = json!(true);
+            tools.push(tool);
+        }
+        return Ok(json!(tools));
+    }
     let mut db = catalog::open(&database_path()?)?;
     match action {
         #[cfg(windows)]
@@ -144,15 +154,6 @@ fn dispatch(app: &AppHandle, action: &str, args: &Value) -> Af<Value> {
         "validate_control" => {
             control::validate(string(args, "name")?, &args["args"])?;
             Ok(Value::Null)
-        }
-        "tools" => {
-            let mut tools = mcp::tools(true);
-            #[cfg(windows)]
-            for mut tool in control::tools() {
-                tool["desktop"] = json!(true);
-                tools.push(tool);
-            }
-            Ok(json!(tools))
         }
         _ => mcp::call(&db, action, args, true, "desktop"),
     }
