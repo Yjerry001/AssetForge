@@ -1,4 +1,5 @@
 #include "AssetForgeBridgeModule.h"
+#include "AssetForgeInternal.h"
 
 #include "AssetExportTask.h"
 #include "AssetImportTask.h"
@@ -12,6 +13,8 @@
 #include "Engine/StaticMesh.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/Texture2D.h"
+#include "Misc/SecureHash.h"
+#include "Sound/SoundWave.h"
 #include "Exporters/Exporter.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformProcess.h"
@@ -42,10 +45,8 @@ using FBridgeTicker = FTicker;
 DEFINE_LOG_CATEGORY_STATIC(LogAssetForgeBridge, Log, All);
 IMPLEMENT_MODULE(FAssetForgeBridgeModule, AssetForgeBridge)
 
-namespace
+namespace AssetForge
 {
-using FObject = TSharedRef<FJsonObject>;
-using FValues = TArray<TSharedPtr<FJsonValue>>;
 using FSource = TPair<FString, FString>;
 
 constexpr int64 MaxSourceBytes = 512ll * 1024ll * 1024ll;
@@ -59,7 +60,7 @@ FString Field(const FObject& Obj, const TCHAR* Name)
     return Value;
 }
 
-bool WriteJson(const FString& File, const FObject& Obj, bool bReplace = false)
+bool WriteJson(const FString& File, const FObject& Obj, bool bReplace)
 {
     FString Json;
     const auto Writer = TJsonWriterFactory<>::Create(&Json);
@@ -113,16 +114,54 @@ IAssetRegistry& Registry()
     return FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry").Get();
 }
 
+// Hold one metadata-only snapshot on the editor thread. Paging must not
+// re-enumerate a changing registry or load the assets between requests.
+struct FRegistrySnapshot
+{
+    FString Id;
+    FString Folder;
+    TArray<FAssetData> Items;
+    int32 Offset = 0;
+    double Deadline = 0;
+};
+static TUniquePtr<FRegistrySnapshot> Snapshot;
+
 bool ListAssets(const FObject& Cmd, const FObject& Result)
 {
     const FString Folder = Field(Cmd, TEXT("destinationPath"));
     if (!GameFolder(Folder)) return Fail(Result, TEXT("Invalid /Game folder"));
-    TArray<FAssetData> Found;
-    Registry().GetAssetsByPath(FName(*Folder), Found, true);
-    FValues Entries;
-    for (const FAssetData& Asset : Found)
+    const bool bPaged = Cmd->HasField(TEXT("pageSize"));
+    int32 PageSize = 2000;
+    if (bPaged && (!Cmd->TryGetNumberField(TEXT("pageSize"), PageSize) || PageSize < 1 || PageSize > 2000))
+        return Fail(Result, TEXT("Invalid page size"));
+    FRegistrySnapshot Local;
+    FRegistrySnapshot* Page = &Local;
+    if (Cmd->HasField(TEXT("snapshotId")) || Cmd->HasField(TEXT("offset")))
     {
-        if (Entries.Num() >= 2000) break;
+        int32 Offset = 0;
+        if (!bPaged || !Snapshot || Snapshot->Deadline < FPlatformTime::Seconds() || Snapshot->Folder != Folder
+            || Snapshot->Id != Field(Cmd, TEXT("snapshotId")) || !Cmd->TryGetNumberField(TEXT("offset"), Offset)
+            || Offset != Snapshot->Offset)
+            return Fail(Result, TEXT("工程快照已变化，请重新刷新对象"));
+        Page = Snapshot.Get();
+    }
+    else
+    {
+        if (bPaged)
+        {
+            if (Registry().IsLoadingAssets()) return Fail(Result, TEXT("注册表仍在扫描，请稍后刷新对象"));
+            Snapshot = MakeUnique<FRegistrySnapshot>();
+            Page = Snapshot.Get();
+            Page->Id = Field(Cmd, TEXT("requestId"));
+            Page->Folder = Folder;
+        }
+        Registry().GetAssetsByPath(FName(*Folder), Page->Items, true);
+    }
+    FValues Entries;
+    const int32 End = Page->Offset + FMath::Min(PageSize, Page->Items.Num() - Page->Offset);
+    for (; Page->Offset < End; ++Page->Offset)
+    {
+        const FAssetData& Asset = Page->Items[Page->Offset];
         FObject Item = MakeShared<FJsonObject>();
 #if ENGINE_MAJOR_VERSION >= 5 && ENGINE_MINOR_VERSION >= 1
         Item->SetStringField(TEXT("path"), Asset.GetObjectPathString());
@@ -133,7 +172,17 @@ bool ListAssets(const FObject& Cmd, const FObject& Result)
 #endif
         Entries.Add(MakeShared<FJsonValueObject>(Item));
     }
-    Result->SetNumberField(TEXT("total"), Found.Num());
+    Result->SetNumberField(TEXT("total"), Page->Items.Num());
+    if (bPaged)
+    {
+        Result->SetStringField(TEXT("snapshotId"), Page->Id);
+        if (Page->Offset < Page->Items.Num())
+        {
+            Page->Deadline = FPlatformTime::Seconds() + 60.0;
+            Result->SetNumberField(TEXT("nextOffset"), Page->Offset);
+        }
+        else Snapshot.Reset();
+    }
     Result->SetBoolField(TEXT("registryLoading"), Registry().IsLoadingAssets());
     Result->SetArrayField(TEXT("objects"), Entries);
     return true;
@@ -165,7 +214,7 @@ bool AlreadySaved(const FObject& Item, const FString& Destination, FValues& Path
 bool SourceAllowed(const FString& Source)
 {
     static const TArray<FString> Extensions = { TEXT("fbx"), TEXT("obj"), TEXT("glb"), TEXT("gltf"),
-        TEXT("tga"), TEXT("png"), TEXT("jpg"), TEXT("jpeg"), TEXT("exr"), TEXT("hdr") };
+        TEXT("tga"), TEXT("png"), TEXT("jpg"), TEXT("jpeg"), TEXT("exr"), TEXT("hdr"), TEXT("wav") };
     return !FPaths::IsRelative(Source) && Extensions.Contains(FPaths::GetExtension(Source).ToLower())
         && IFileManager::Get().FileSize(*Source) > 0;
 }
@@ -176,6 +225,25 @@ bool LinkAllowed(const FString& Source)
     return !FPaths::IsRelative(Source)
         && (Extension == TEXT("uasset") || Extension == TEXT("umap"))
         && IFileManager::Get().FileSize(*Source) > 0;
+}
+
+bool IdenticalFiles(const FString& First, const FString& Second)
+{
+    IFileManager& Files = IFileManager::Get();
+    TUniquePtr<FArchive> A(Files.CreateFileReader(*First));
+    TUniquePtr<FArchive> B(Files.CreateFileReader(*Second));
+    if (!A || !B || A->TotalSize() < 0 || A->TotalSize() != B->TotalSize()) return false;
+    constexpr int32 Chunk = 128 * 1024;
+    TArray<uint8> Buffer;
+    Buffer.SetNumUninitialized(Chunk * 2);
+    for (int64 Left = A->TotalSize(); Left > 0; Left -= Chunk)
+    {
+        const int64 Size = FMath::Min<int64>(Chunk, Left);
+        A->Serialize(Buffer.GetData(), Size);
+        B->Serialize(Buffer.GetData() + Chunk, Size);
+        if (A->IsError() || B->IsError() || FMemory::Memcmp(Buffer.GetData(), Buffer.GetData() + Chunk, Size)) return false;
+    }
+    return true;
 }
 
 bool LinkOne(const FObject& Item, const FObject& Row)
@@ -191,29 +259,43 @@ bool LinkOne(const FObject& Item, const FObject& Row)
         return Fail(Row, TEXT("Could not create project Content folder"));
 
     const FString SourceStem = FPaths::Combine(FPaths::GetPath(Source), FPaths::GetBaseFilename(Source));
-    TArray<FString> Companions;
-    IFileManager::Get().FindFiles(Companions, *(SourceStem + TEXT(".*")), true, false);
-    const FString AllowedSidecars = TEXT("|uasset|umap|uexp|ubulk|uptnl|ushaderbytecode|ushadercode|bin|");
-    TArray<TSharedPtr<FJsonValue>> Paths;
-    for (const FString& CompanionName : Companions)
+    const FString Package = Target / FPaths::GetBaseFilename(Source);
+    if (!FPackageName::IsValidLongPackageName(Package)) return Fail(Row, TEXT("Invalid UE package path"));
+    const FString OtherExt = Source.EndsWith(TEXT(".umap")) ? TEXT(".uasset") : TEXT(".umap");
+    const FString OtherPackage = DestinationDir / (FPaths::GetBaseFilename(Source) + OtherExt);
+    if (IFileManager::Get().FileExists(*OtherPackage))
+        return Fail(Row, TEXT("A package of another type already uses this name"));
+    TArray<FString> Pending;
+    for (const TCHAR* Ext : {TEXT(".uexp"), TEXT(".ubulk"), TEXT(".m.ubulk"), TEXT(".uptnl"),
+                             TEXT(".ushaderbytecode"), TEXT(".ushadercode"), TEXT(".bin")})
+        if (IFileManager::Get().FileExists(*(SourceStem + Ext))) Pending.Add(SourceStem + Ext);
+    Pending.Add(Source);
+    // Check the whole package before copying any sidecars. The main package is
+    // written last, so the registry never sees an incomplete new asset.
+    TArray<FString> Missing;
+    for (const FString& Companion : Pending)
     {
-        const FString Extension = FPaths::GetExtension(CompanionName).ToLower();
-        if (!AllowedSidecars.Contains(TEXT("|") + Extension + TEXT("|"))) continue;
-        const FString Companion = FPaths::Combine(FPaths::GetPath(Source), CompanionName);
-        const FString Destination = FPaths::Combine(DestinationDir, CompanionName);
-        if (IFileManager::Get().FileExists(*Destination))
-        {
-            if (IFileManager::Get().FileSize(*Destination) != IFileManager::Get().FileSize(*Companion))
-                return Fail(Row, TEXT("Destination already contains a different package"));
-            continue;
-        }
-        if (IFileManager::Get().Copy(*Destination, *Companion, false, false, false, nullptr) == COPY_Fail)
+        const FString Destination = DestinationDir / FPaths::GetCleanFilename(Companion);
+        if (!IFileManager::Get().FileExists(*Destination)) Missing.Add(Companion);
+        else if (!IdenticalFiles(Companion, Destination))
+            return Fail(Row, TEXT("Destination already contains a different package"));
+    }
+    for (const FString& Companion : Missing)
+    {
+        const FString Destination = DestinationDir / FPaths::GetCleanFilename(Companion);
+        if (IFileManager::Get().Copy(*Destination, *Companion, false, false, false, nullptr) != COPY_OK)
             return Fail(Row, TEXT("Could not copy UE asset package"));
     }
-    TArray<FString> ScanPaths{Target};
-    Registry().ScanPathsSynchronous(ScanPaths, true);
     TArray<FAssetData> Assets;
-    Registry().GetAssetsByPath(FName(*Target), Assets, true);
+    Registry().GetAssetsByPackageName(FName(*Package), Assets);
+    if (!Missing.IsEmpty() || Assets.IsEmpty())
+    {
+        Registry().ScanFilesSynchronous({DestinationDir / FPaths::GetCleanFilename(Source)}, true);
+        Assets.Reset();
+        Registry().GetAssetsByPackageName(FName(*Package), Assets);
+    }
+    if (Assets.IsEmpty()) return Fail(Row, TEXT("UE could not recognize the copied package"));
+    FValues Paths;
     for (const FAssetData& Asset : Assets)
     {
 #if ENGINE_MAJOR_VERSION >= 5 && ENGINE_MINOR_VERSION >= 1
@@ -408,6 +490,51 @@ bool ImportAssets(const FObject& Cmd, const FObject& Result, const FString& Root
     return true;
 }
 
+bool ExportObjectFile(UObject* Asset, const FString& Folder, FString& Output, FString& Error)
+{
+    if (!Asset || !Asset->IsAsset() || !Asset->GetPathName().StartsWith(TEXT("/Game/")))
+    {
+        Error = TEXT("Cannot load the specified project asset");
+        return false;
+    }
+    FString Extension;
+    if (Asset->IsA<UStaticMesh>() || Asset->IsA<USkeletalMesh>()) Extension = TEXT("fbx");
+    else if (Asset->IsA<UTexture2D>()) Extension = TEXT("tga");
+    else if (Asset->IsA<USoundWave>()) Extension = TEXT("wav");
+    else
+    {
+        Error = TEXT("This UE class has no direct source exporter");
+        return false;
+    }
+    if (!IFileManager::Get().MakeDirectory(*Folder, true))
+    {
+        Error = TEXT("Export directory unavailable");
+        return false;
+    }
+    Output = Folder / (Asset->GetName() + TEXT(".") + Extension);
+    if (IFileManager::Get().FileExists(*Output))
+    {
+        Error = TEXT("Output already exists");
+        return false;
+    }
+    TStrongObjectPtr<UAssetExportTask> Task(NewObject<UAssetExportTask>());
+    Task->Object = Asset;
+    Task->Filename = Output;
+    Task->bAutomated = true;
+    Task->bPrompt = false;
+    // This request owns a fresh output folder. The guard above rejects
+    // collisions. Skip UE's optional read-back of a nonexistent previous file.
+    Task->bReplaceIdentical = true;
+    Task->bWriteEmptyFiles = false;
+    if (!UExporter::RunAssetExportTask(Task.Get()) || IFileManager::Get().FileSize(*Output) <= 0)
+    {
+        IFileManager::Get().Delete(*Output);
+        Error = TEXT("Export failed. ") + FString::Join(Task->Errors, TEXT(" "));
+        return false;
+    }
+    return true;
+}
+
 bool ExportAsset(const FObject& Cmd, const FObject& Result, const FString& Folder)
 {
     FString Path = Field(Cmd, TEXT("assetPath"));
@@ -419,26 +546,15 @@ bool ExportAsset(const FObject& Cmd, const FObject& Result, const FString& Folde
     UObject* Asset = LoadObject<UObject>(nullptr, *Path);
     if (!Asset || !Asset->IsAsset() || !Asset->GetPathName().StartsWith(TEXT("/Game/")))
         return Fail(Result, TEXT("Cannot load the specified project asset"));
-    FString Extension;
-    if (Asset->IsA<UStaticMesh>() || Asset->IsA<USkeletalMesh>()) Extension = TEXT("fbx");
-    else if (Asset->IsA<UTexture2D>()) Extension = TEXT("tga");
-    else return Fail(Result, TEXT("Only StaticMesh, SkeletalMesh and Texture2D are supported for export"));
-    const FString File = Folder / (Asset->GetName() + TEXT(".") + Extension);
-    if (IFileManager::Get().DirectoryExists(*Folder) || !IFileManager::Get().MakeDirectory(*Folder, true))
-        return Fail(Result, TEXT("Export directory unavailable"));
-    TStrongObjectPtr<UAssetExportTask> Task(NewObject<UAssetExportTask>());
-    Task->Object = Asset;
-    Task->Filename = File;
-    Task->bAutomated = true;
-    Task->bPrompt = false;
-    Task->bReplaceIdentical = false;
-    Task->bWriteEmptyFiles = false;
-    if (!UExporter::RunAssetExportTask(Task.Get()) || IFileManager::Get().FileSize(*File) <= 0)
-        return Fail(Result, TEXT("Export failed. ") + FString::Join(Task->Errors, TEXT(" ")));
+    FString File, Error;
+    if (!ExportObjectFile(Asset, Folder, File, Error)) return Fail(Result, Error);
     Result->SetStringField(TEXT("output"), File);
     return true;
 }
-} // namespace
+
+} // namespace AssetForge
+
+using namespace AssetForge;
 
 void FAssetForgeBridgeModule::StartupModule()
 {
@@ -449,12 +565,14 @@ void FAssetForgeBridgeModule::StartupModule()
         || !IFileManager::Get().MakeDirectory(*(Root / TEXT("outbox")), true)) return;
     RegisterContentBrowserMenus();
     TickHandle = FBridgeTicker::GetCoreTicker().AddTicker(
-        FTickerDelegate::CreateRaw(this, &FAssetForgeBridgeModule::Tick), 0.4f);
+        FTickerDelegate::CreateRaw(this, &FAssetForgeBridgeModule::Tick), 0.08f);
     UE_LOG(LogAssetForgeBridge, Display, TEXT("AssetForge Bridge online at %s"), *Root);
 }
 
 void FAssetForgeBridgeModule::ShutdownModule()
 {
+    ActiveExtraction = nullptr;
+    Snapshot.Reset();
     RemoveContentBrowserMenus();
     if (TickHandle.IsValid())
     {
@@ -466,7 +584,6 @@ void FAssetForgeBridgeModule::ShutdownModule()
 
 void FAssetForgeBridgeModule::RegisterContentBrowserMenus()
 {
-    if (!FModuleManager::Get().IsModuleLoaded(TEXT("ContentBrowser"))) return;
     FContentBrowserModule& ContentBrowser = FModuleManager::LoadModuleChecked<FContentBrowserModule>(TEXT("ContentBrowser"));
     AssetMenuDelegate = FContentBrowserMenuExtender_SelectedAssets::CreateRaw(
         this, &FAssetForgeBridgeModule::ExtendAssetContextMenu);
@@ -499,35 +616,51 @@ void FAssetForgeBridgeModule::RemoveContentBrowserMenus()
 TSharedRef<FExtender> FAssetForgeBridgeModule::ExtendAssetContextMenu(const TArray<FAssetData>& SelectedAssets)
 {
     TSharedRef<FExtender> Extender = MakeShared<FExtender>();
-    if (SelectedAssets.Num() == 0) return Extender;
-    const FString Destination = SelectedAssets[0].PackagePath.ToString();
-    if (!GameFolder(Destination)) return Extender;
-    Extender->AddMenuExtension(
-        TEXT("GetAssetActions"),
-        EExtensionHook::After,
-        nullptr,
-        FMenuExtensionDelegate::CreateRaw(this, &FAssetForgeBridgeModule::AddImportEntries, Destination));
+    if (SelectedAssets.IsEmpty()) return Extender;
+    TArray<FString> Objects;
+    for (const FAssetData& Data : SelectedAssets)
+    {
+        if (!GameFolder(Data.PackagePath.ToString()) || Data.IsRedirector()) return Extender;
+#if ENGINE_MAJOR_VERSION >= 5 && ENGINE_MINOR_VERSION >= 1
+        Objects.Add(Data.GetObjectPathString());
+#else
+        Objects.Add(Data.ObjectPath.ToString());
+#endif
+    }
+    Extender->AddMenuExtension(TEXT("GetAssetActions"), EExtensionHook::After, nullptr,
+        FMenuExtensionDelegate::CreateRaw(this, &FAssetForgeBridgeModule::AddImportEntries,
+            SelectedAssets[0].PackagePath.ToString(), Objects, false));
     return Extender;
 }
 
 TSharedRef<FExtender> FAssetForgeBridgeModule::ExtendPathContextMenu(const TArray<FString>& SelectedPaths)
 {
     TSharedRef<FExtender> Extender = MakeShared<FExtender>();
-    if (SelectedPaths.Num() == 0 || !GameFolder(SelectedPaths[0])) return Extender;
-    Extender->AddMenuExtension(
-        TEXT("PathViewFolderOptions"),
-        EExtensionHook::After,
-        nullptr,
-        FMenuExtensionDelegate::CreateRaw(this, &FAssetForgeBridgeModule::AddImportEntries, SelectedPaths[0]));
+    if (SelectedPaths.IsEmpty()) return Extender;
+    for (const FString& Path : SelectedPaths)
+        if (!GameFolder(Path)) return Extender;
+    Extender->AddMenuExtension(TEXT("PathViewFolderOptions"), EExtensionHook::After, nullptr,
+        FMenuExtensionDelegate::CreateRaw(this, &FAssetForgeBridgeModule::AddImportEntries,
+            SelectedPaths[0], SelectedPaths, true));
     return Extender;
 }
 
-void FAssetForgeBridgeModule::AddImportEntries(FMenuBuilder& MenuBuilder, FString Destination)
+void FAssetForgeBridgeModule::AddImportEntries(FMenuBuilder& MenuBuilder, FString Destination, TArray<FString> Paths, bool bFolders)
 {
     MenuBuilder.BeginSection(TEXT("AssetForge"), FText::FromString(TEXT("AssetForge")));
     MenuBuilder.AddMenuEntry(
+        FText::FromString(TEXT("提取到 AssetForge 资产库")),
+        FText::FromString(bFolders ? TEXT("递归提取所选文件夹。模型、纹理和声音转为源文件，其他类型保留 UE 原包。")
+            : TEXT("只提取选中的资产及模型引用的贴图。材质、蓝图等保留 UE 原包。")),
+        FSlateIcon(), FUIAction(FExecuteAction::CreateRaw(this, &FAssetForgeBridgeModule::RequestExtraction, Paths, bFolders, false)));
+    if (bFolders || Paths.Num() > 1)
+        MenuBuilder.AddMenuEntry(
+            FText::FromString(TEXT("仅提取静态网格体和贴图")),
+            FText::FromString(TEXT("仅导出选区内的静态网格体为 FBX，带上模型引用的项目贴图。选择文件夹时包含子目录。")),
+            FSlateIcon(), FUIAction(FExecuteAction::CreateRaw(this, &FAssetForgeBridgeModule::RequestExtraction, Paths, bFolders, true)));
+    MenuBuilder.AddMenuEntry(
         FText::FromString(TEXT("导入文件到此文件夹...")),
-        FText::FromString(TEXT("选择 FBX、GLB、OBJ 或贴图，并导入到当前 Content Browser 文件夹")),
+        FText::FromString(TEXT("选择 FBX、GLB、OBJ、WAV 或贴图，并导入到当前 Content Browser 文件夹")),
         FSlateIcon(),
         FUIAction(FExecuteAction::CreateRaw(this, &FAssetForgeBridgeModule::ImportFromDialog, Destination, false, false)));
     MenuBuilder.AddMenuEntry(
@@ -542,7 +675,7 @@ void FAssetForgeBridgeModule::AddImportEntries(FMenuBuilder& MenuBuilder, FStrin
         FUIAction(FExecuteAction::CreateRaw(this, &FAssetForgeBridgeModule::ImportFromDialog, Destination, false, true)));
     MenuBuilder.AddMenuEntry(
         FText::FromString(TEXT("链接导入 UE 资产文件夹...")),
-        FText::FromString(TEXT("递归复制 .uasset 及其伴随文件，保留相对目录")),
+        FText::FromString(TEXT("从工程 Content 目录选择时保留原 /Game 路径，避免材质引用丢失。其他来源保留相对目录。")),
         FSlateIcon(),
         FUIAction(FExecuteAction::CreateRaw(this, &FAssetForgeBridgeModule::ImportFromDialog, Destination, true, true)));
     MenuBuilder.AddMenuEntry(
@@ -560,7 +693,7 @@ void FAssetForgeBridgeModule::ImportFromDialog(FString Destination, bool bFolder
     if (!Desktop) return;
     const FString Filter = bLink
         ? TEXT("Unreal assets (*.uasset;*.umap)|*.uasset;*.umap")
-        : TEXT("Source assets (*.fbx;*.obj;*.glb;*.gltf;*.png;*.tga;*.jpg;*.jpeg;*.exr;*.hdr)|*.fbx;*.obj;*.glb;*.gltf;*.png;*.tga;*.jpg;*.jpeg;*.exr;*.hdr");
+        : TEXT("Source assets (*.fbx;*.obj;*.glb;*.gltf;*.png;*.tga;*.jpg;*.jpeg;*.exr;*.hdr;*.wav)|*.fbx;*.obj;*.glb;*.gltf;*.png;*.tga;*.jpg;*.jpeg;*.exr;*.hdr;*.wav");
     TArray<FString> Files;
     FString SourceRoot;
     bool bSelected = false;
@@ -597,8 +730,34 @@ void FAssetForgeBridgeModule::ImportFromDialog(FString Destination, bool bFolder
             FMessageDialog::Open(EAppMsgType::Ok, FText::FromString(TEXT("文件总大小超过 2 GiB，已取消本次导入。请分批导入。")));
             return;
         }
-        Sources.Add(FSource(File, DestinationForSource(Destination, SourceRoot, File)));
+        FString Target = DestinationForSource(Destination, SourceRoot, File);
+        if (bLink)
+        {
+            // UE package references are absolute mount paths. Remapping only the
+            // filesystem folders makes a copied mesh silently lose its materials.
+            FString Normal = FPaths::ConvertRelativePathToFull(File);
+            FPaths::NormalizeFilename(Normal);
+            const int32 Mark = Normal.Find(TEXT("/Content/"), ESearchCase::IgnoreCase, ESearchDir::FromEnd);
+            if (Mark > 0)
+            {
+                const FString PackageRoot = Normal.Left(Mark);
+                TArray<FString> Projects;
+                IFileManager::Get().FindFiles(Projects, *(PackageRoot / TEXT("*.uproject")), true, false);
+                if (!Projects.IsEmpty() || PackageRoot.EndsWith(TEXT("/Unreal")))
+                {
+                    const FString Dir = FPaths::GetPath(Normal.Mid(Mark + 9));
+                    const FString Original = Dir.IsEmpty() ? FString(TEXT("/Game")) : FString(TEXT("/Game")) / Dir;
+                    if (GameFolder(Original)) Target = Original;
+                }
+            }
+        }
+        Sources.Add(FSource(File, Target));
     }
+    if (bLink && Sources.ContainsByPredicate([&](const FSource& Source)
+        { return Source.Value != DestinationForSource(Destination, SourceRoot, Source.Key); })
+        && FMessageDialog::Open(EAppMsgType::YesNo, FText::FromString(
+            TEXT("检测到 UE 工程原包。为保留材质和贴图引用，将按原工程的 /Game 路径复制，保留已有文件。继续吗？"))) != EAppReturnType::Yes)
+        return;
     if (bLink) QueueLinkImports(Sources);
     else QueueSourceImports(Sources);
 }
@@ -687,7 +846,41 @@ void FAssetForgeBridgeModule::QueueLinkImports(const TArray<FSource>& Sources)
         FText::AsNumber(Queued)));
 }
 
+void FAssetForgeBridgeModule::RequestExtraction(TArray<FString> Paths, bool bFolders, bool bMeshes)
+{
+    if (Paths.IsEmpty() || Paths.Num() > 4096 || GEditor->PlayWorld)
+    {
+        FMessageDialog::Open(EAppMsgType::Ok, FText::FromString(TEXT("请结束播放，选择资产或文件夹。超过 4096 项请直接选择父目录。")));
+        return;
+    }
+    // The editor supplies a one-time selection, never a filesystem destination.
+    // The desktop resolves both the connected project and its registered library.
+    const FString Id = FGuid::NewGuid().ToString(EGuidFormats::Digits).ToLower();
+    FObject Request = MakeShared<FJsonObject>();
+    Request->SetStringField(TEXT("requestId"), Id);
+    Request->SetStringField(TEXT("sessionId"), Session);
+    Request->SetStringField(TEXT("mode"), bMeshes ? TEXT("static_mesh") : TEXT("all"));
+    Request->SetNumberField(TEXT("expiresAt"), static_cast<double>(FDateTime::UtcNow().ToUnixTimestamp() + 240));
+    FValues Selection;
+    for (const FString& Path : Paths) Selection.Add(MakeShared<FJsonValueString>(Path));
+    Request->SetArrayField(bFolders ? TEXT("sourcePaths") : TEXT("assetPaths"), Selection);
+    const FString Requests = Root / TEXT("selections");
+    WriteStatus(true);
+    if (!IFileManager::Get().MakeDirectory(*Requests, true)
+        || !WriteJson(Requests / (Id + TEXT(".json")), Request))
+    {
+        FMessageDialog::Open(EAppMsgType::Ok, FText::FromString(TEXT("无法保存选区，请检查工程 Saved 目录的写入权限。")));
+        return;
+    }
+    LaunchDesktop(TEXT("--ue-extract ") + Id);
+}
+
 void FAssetForgeBridgeModule::OpenAssetForge() const
+{
+    LaunchDesktop(TEXT("--open-command"));
+}
+
+void FAssetForgeBridgeModule::LaunchDesktop(const FString& Arguments) const
 {
     TArray<FString> Candidates;
     const FString ProgramFiles = FPlatformMisc::GetEnvironmentVariable(TEXT("ProgramW6432"));
@@ -698,8 +891,12 @@ void FAssetForgeBridgeModule::OpenAssetForge() const
     {
         if (FPaths::FileExists(Candidate))
         {
-            FPlatformProcess::CreateProc(*Candidate, TEXT("--open-command"), false, false, false, nullptr, 0, nullptr, nullptr);
-            return;
+            FProcHandle Handle = FPlatformProcess::CreateProc(*Candidate, *Arguments, true, false, false, nullptr, 0, nullptr, nullptr);
+            if (Handle.IsValid())
+            {
+                FPlatformProcess::CloseProc(Handle);
+                return;
+            }
         }
     }
     FMessageDialog::Open(EAppMsgType::Ok, FText::FromString(TEXT("找不到 AssetForge.exe，请先安装桌面程序。")));
@@ -710,6 +907,7 @@ void FAssetForgeBridgeModule::WriteStatus(bool bOnline) const
     FObject Status = MakeShared<FJsonObject>();
     Status->SetStringField(TEXT("schemaVersion"), TEXT("2"));
     Status->SetStringField(TEXT("bridgeVersion"), TEXT("0.2.0"));
+    Status->SetBoolField(TEXT("batchExtraction"), true);
     Status->SetStringField(TEXT("engineVersion"), EngineVersion());
     Status->SetStringField(TEXT("projectFile"), FPaths::ConvertRelativePathToFull(FPaths::GetProjectFilePath()));
     Status->SetStringField(TEXT("sessionId"), Session);
@@ -723,11 +921,19 @@ bool FAssetForgeBridgeModule::Tick(float)
 {
     if (bBusy || !GEditor || GEditor->PlayWorld || IsGarbageCollecting()) return true;
     TGuardValue<bool> Guard(bBusy, true);
+    if (Snapshot && FPlatformTime::Seconds() > Snapshot->Deadline) Snapshot.Reset();
     if (FPlatformTime::Seconds() >= NextHeartbeat)
     {
         WriteStatus(true);
         NextHeartbeat = FPlatformTime::Seconds() + 4.0;
     }
+    if (ActiveExtraction)
+    {
+        if (ActiveExtraction()) ActiveExtraction = nullptr;
+        return true;
+    }
+    if (FPlatformTime::Seconds() < NextPoll) return true;
+    NextPoll = FPlatformTime::Seconds() + 0.4;
     TArray<FString> Names;
     IFileManager::Get().FindFiles(Names, *(Root / TEXT("inbox") / TEXT("*.json")), true, false);
     Names.Sort();
@@ -788,9 +994,30 @@ void FAssetForgeBridgeModule::ProcessCommand(const FString& Name)
             bOk = LinkAssets(Cmd, Result);
         else if (Op == TEXT("export"))
             bOk = ExportAsset(Cmd, Result, Root / TEXT("exports") / Id);
+        else if (Op == TEXT("export_batch"))
+        {
+            TFunction<bool()> Step = BeginExtraction(Cmd, Result, Root / TEXT("outbox"));
+            if (Step)
+            {
+                ActiveExtraction = [this, Step = MoveTemp(Step), Result, Id, Op]() mutable
+                {
+                    if (!Step()) return false;
+                    PublishResult(Id, Result, Op, !Result->HasField(TEXT("error")));
+                    return true;
+                };
+                return;
+            }
+        }
         else Fail(Result, TEXT("Unsupported operation"));
     }
     else Fail(Result, TEXT("Invalid command file"));
+    PublishResult(Id, Result, Op, bOk);
+}
+
+void FAssetForgeBridgeModule::PublishResult(const FString& Id, const FObject& Result, const FString& Op, bool bOk)
+{
+    const FString Output = Root / TEXT("outbox") / (Id + TEXT(".json"));
+    const FString Claimed = Root / TEXT("inbox") / (Id + TEXT(".json.processing"));
     Result->SetStringField(TEXT("operation"), Op);
     Result->SetBoolField(TEXT("ok"), bOk);
     Result->SetStringField(TEXT("completedAt"), FDateTime::UtcNow().ToIso8601());

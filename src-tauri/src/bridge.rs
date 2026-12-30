@@ -35,6 +35,8 @@ pub struct Status {
     pub project_file: PathBuf,
     #[serde(default)]
     registry_loading: bool,
+    #[serde(default)]
+    pub batch_extraction: bool,
     online: bool,
     unix_time: i64,
 }
@@ -45,7 +47,7 @@ pub struct Editor {
     pub root: PathBuf,
 }
 
-fn read_json(path: &Path) -> Af<Value> {
+pub(crate) fn read_json(path: &Path) -> Af<Value> {
     let m = fs::symlink_metadata(path)?;
     if crate::catalog::linked(&m) || !m.is_file() || m.len() > 8 * 1024 * 1024 {
         return Err("桥接文件不是有效的本地 JSON".into());
@@ -159,9 +161,11 @@ impl Editor {
         }
     }
 
-    fn query(&self, op: &str) -> Af<Value> {
+    fn query(&self, op: &str, mut command: Value) -> Af<Value> {
         let id = fresh_id();
-        self.submit(&id, json!({"operation":op,"destinationPath":"/Game"}))?;
+        command["operation"] = json!(op);
+        command["destinationPath"] = json!("/Game");
+        self.submit(&id, command)?;
         let reply = self
             .wait(&id, op, if op == "ping" { 12 } else { 45 })?
             .ok_or("UE 没有响应，请检查编辑器是否处于播放或繁忙状态")?;
@@ -211,7 +215,7 @@ pub fn registered(db: &Connection, id: &str) -> Af<PathBuf> {
 
 pub fn connect(db: &mut Connection, file: &Path) -> Af<Value> {
     let editor = Editor::from_file(file)?;
-    editor.query("ping")?;
+    editor.query("ping", json!({}))?;
     db.execute(
         "INSERT INTO projects(id,file,engine,connected) VALUES (?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET engine=excluded.engine,connected=excluded.connected",
@@ -232,41 +236,106 @@ pub fn connect(db: &mut Connection, file: &Path) -> Af<Value> {
 }
 
 pub fn sync_registry(db: &mut Connection, editor: &Editor) -> Af<u64> {
-    let response = editor.query("list")?;
-    let objects = response["objects"].as_array().ok_or("UE 未返回对象列表")?;
-    let tx = db.transaction()?;
-    tx.execute("DELETE FROM ue_objects WHERE project=?", [&editor.id])?;
-    for row in objects {
-        tx.execute(
-            "INSERT OR IGNORE INTO ue_objects(project,path,kind) VALUES (?,?,?)",
-            params![
-                editor.id,
-                row["path"].as_str().ok_or("缺少对象路径")?,
-                row["kind"].as_str().ok_or("缺少对象类型")?
-            ],
-        )?;
+    registry_pages(db, &editor.id, |command| editor.query("list", command))
+}
+
+// Keep the last complete snapshot available to the UI and MCP while waiting
+// for editor pages. Only the final swap takes the catalog's write lock.
+pub(crate) fn registry_pages(
+    db: &mut Connection,
+    project: &str,
+    mut fetch: impl FnMut(Value) -> Af<Value>,
+) -> Af<u64> {
+    db.execute_batch(
+        "DROP TABLE IF EXISTS temp.registry_page;
+        CREATE TEMP TABLE registry_page(path TEXT PRIMARY KEY, kind TEXT NOT NULL);",
+    )?;
+    let mut offset = 0_u64;
+    let mut snapshot = Value::Null;
+    let mut expected = None;
+    loop {
+        let mut command = json!({"pageSize":2000});
+        if offset > 0 {
+            command["snapshotId"] = snapshot.clone();
+            command["offset"] = json!(offset);
+        }
+        let response = fetch(command)?;
+        if response["registryLoading"] == true {
+            return Err("注册表仍在扫描，请稍后刷新对象".into());
+        }
+        let objects = response["objects"].as_array().ok_or("UE 未返回对象列表")?;
+        let total = response["total"].as_u64().unwrap_or(objects.len() as u64);
+        let end = offset + objects.len() as u64;
+        if objects.len() > 2000 || total < end || expected.is_some_and(|n| n != total) {
+            return Err("工程对象数量变动，请重新刷新".into());
+        }
+        expected = Some(total);
+        if offset == 0 && !response["snapshotId"].is_null() {
+            snapshot = response["snapshotId"].clone();
+            if snapshot != response["requestId"] || !snapshot.as_str().is_some_and(valid_id) {
+                return Err("工程快照标识无效".into());
+            }
+        } else if response["snapshotId"] != snapshot {
+            return Err("工程快照已过期，请重新刷新".into());
+        }
+        {
+            let mut insert = db.prepare("INSERT INTO temp.registry_page VALUES(?,?)")?;
+            for row in objects {
+                insert.execute(params![
+                    row["path"].as_str().ok_or("缺少对象路径")?,
+                    row["kind"].as_str().ok_or("缺少对象类型")?
+                ])?;
+            }
+        }
+        // Older bridge versions only return the first page without a token.
+        if response["nextOffset"].is_null() {
+            if !snapshot.is_null() && end != total {
+                return Err("工程快照不完整，请重新刷新".into());
+            }
+            offset = end;
+            break;
+        }
+        if snapshot.is_null()
+            || end <= offset
+            || end >= total
+            || response["nextOffset"].as_u64() != Some(end)
+        {
+            return Err("工程快照分页无效".into());
+        }
+        offset = end;
     }
+    let tx = db.transaction()?;
+    tx.execute("DELETE FROM ue_objects WHERE project=?", [project])?;
+    tx.execute(
+        "INSERT INTO ue_objects SELECT ?,path,kind FROM temp.registry_page",
+        [project],
+    )?;
+    tx.execute_batch("DROP TABLE temp.registry_page;")?;
     tx.commit()?;
-    Ok(response["total"].as_u64().unwrap_or(objects.len() as u64))
+    Ok(offset)
 }
 
 pub fn projects(db: &Connection, desktop: bool) -> Af<Value> {
     let mut s =
-        db.prepare("SELECT id,file,engine,connected FROM projects ORDER BY connected DESC")?;
+        db.prepare("SELECT id,file,engine,connected,(SELECT count(*) FROM ue_objects WHERE project=projects.id) FROM projects ORDER BY connected DESC")?;
     let items=s.query_map([],|r| {
         let path=PathBuf::from(r.get::<_,String>(1)?);
         let editor = Editor::from_file(&path).ok();
         let mut item=json!({"id":r.get::<_,String>(0)?,"name":path.file_stem().unwrap_or_default().to_string_lossy(),
-            "engineVersion":r.get::<_,String>(2)?,"connectedAt":r.get::<_,i64>(3)?,"online":editor.is_some(),
+            "engineVersion":r.get::<_,String>(2)?,"connectedAt":r.get::<_,i64>(3)?,"objectCount":r.get::<_,u64>(4)?,"online":editor.is_some(),
+            "batchExtraction":editor.as_ref().is_some_and(|e|e.status.batch_extraction),
             "registryLoading":editor.is_some_and(|e|e.status.registry_loading)});
-        if desktop{item["file"]=json!(path);}
+        if desktop{
+            item["file"]=json!(path);
+            item["targetLibraryId"]=json!(crate::extraction::target(db,&r.get::<_,String>(0)?).ok().flatten());
+        }
         Ok(item)
     })?.collect::<Result<Vec<_>,_>>()?;
     Ok(Value::Array(items))
 }
 
 pub fn objects(db: &Connection, project: &str, query: &str) -> Af<Value> {
-    let mut stmt=db.prepare("SELECT path,kind FROM ue_objects WHERE project=? AND instr(lower(path),lower(?))>0 ORDER BY path LIMIT 200")?;
+    let mut stmt=db.prepare("SELECT path,kind FROM ue_objects WHERE project=? AND (instr(lower(path),lower(?2))>0 OR instr(lower(kind),lower(?2))>0) ORDER BY path LIMIT 200")?;
     let rows = stmt
         .query_map(params![project, query], |r| {
             Ok(json!({"path":r.get::<_,String>(0)?,"kind":r.get::<_,String>(1)?}))

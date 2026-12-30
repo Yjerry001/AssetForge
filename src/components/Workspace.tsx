@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { ArrowRight, Check, ChevronRight, CircleCheck, ClipboardCopy, FileBox, FolderOpen, History, Plug, RefreshCw, Search, Sparkles, X } from 'lucide-react'
 import { actions, desktop, size, states, time, toolNames } from '../lib/bridge'
 import { examples, parseCommand, type Intent } from '../lib/aiCommands'
+import { ExtractionList, ExtractionPanel, type ExtractionControls } from './Extraction'
 import { DialogTitleBar } from './TitleBar'
 import type { Asset, Overview, Plan, PlanOp, Project, Tool, UnrealObject } from '../lib/types'
 
@@ -27,7 +28,8 @@ export function ProjectList({projects, current, select}: {projects: Project[], c
     <span>{p.registryLoading?'扫描中':p.online?'在线':'离线'}</span><ChevronRight size={14}/></button>)}</div>
 }
 
-export function UnrealView({data, project, select, connect, install, refresh, plan, disabled}: {
+export function UnrealView({data, project, select, connect, install, refresh, plan, disabled, extraction}: {
+  extraction:ExtractionControls
   data:Overview, project?:Project, select:(id:string)=>void, connect:()=>void, install:()=>void, refresh:()=>void,
   plan:(op:PlanOp,target?:string)=>void, disabled:boolean
 }) {
@@ -43,6 +45,10 @@ export function UnrealView({data, project, select, connect, install, refresh, pl
       .then(r=>{if(!stale)setRows(r.objects)}).catch(e=>{if(!stale)setError(String(e))}),150)
     return ()=>{stale=true;clearTimeout(timer)}
   },[project?.id,project?.connectedAt,filter])
+  const folders=Array.from(new Set(rows.flatMap(o=>{
+    const parts=o.path.split('/').slice(0,-1)
+    return parts.slice(2).map((_,i)=>parts.slice(0,3+i).join('/'))
+  }))).sort()
   return <>
     <div className="heading"><div><h1>Unreal 工程</h1><p>按目标工程和 UE 版本管理资产。</p></div></div>
     <div className="row wrap">
@@ -57,14 +63,18 @@ export function UnrealView({data, project, select, connect, install, refresh, pl
       <p>本机预编译版本适用 UE 5.7 和 5.9。已有同名插件会保留。</p>
     </div>}
     <ProjectList projects={data.projects} current={project} select={select}/>
+    {project&&<><ExtractionPanel key={project.id} project={project} disabled={disabled} data={data} folders={folders} {...extraction}/>
+    <ExtractionList projectId={project.id} data={data} disabled={disabled} {...extraction}/></>}
     {project?.registryLoading&&<div className="notice">UE 正在扫描资产注册表，首次导入可能需要等待。扫描结束后可点「刷新对象」更新列表。</div>}
     {project && <><div className="section-heading"><h3>项目对象</h3><button disabled={!project.online||disabled} onClick={()=>plan('export')}>按路径导出</button></div>
-      <div className="search"><Search/><input placeholder="搜索最近同步的 UE 对象" value={filter} onChange={e=>setFilter(e.target.value)}/></div>
-      <p className="hint">{project.online?'按需刷新工程快照':'当前为离线快照'} · 快照最多 2,000 个对象，每次显示前 200 条匹配结果</p>
+      <div className="search"><Search/><input placeholder="按名称、路径或 UE 类名搜索" value={filter} onChange={e=>setFilter(e.target.value)}/></div>
+      <p className="hint">{project.online?'按需刷新工程快照':'当前为离线快照'} · 已收录 {project.objectCount.toLocaleString()} 个对象，按名称、路径或 UE 类型搜索，每次显示前 200 条结果</p>
       {error && <p className="error">{error}</p>}
       <div className="entries">{rows.map(obj=><div className="entry" key={obj.path}><FileBox size={17}/>
         <div className="copy"><strong>{obj.path.split('.').pop()}</strong><small title={obj.path}>{obj.kind} · {obj.path}</small></div>
-        {['Texture2D','StaticMesh','SkeletalMesh'].includes(obj.kind)&&<button disabled={!project.online || disabled} onClick={()=>plan('export',obj.path)}>导出</button>}</div>)}
+        {project.batchExtraction?<button disabled={!project.online||disabled||!project.targetLibraryId} title="提取当前对象及其引用贴图"
+          onClick={()=>extraction.send('extract_ue',{projectId:project.id,libraryId:project.targetLibraryId,mode:'all',assetPaths:[obj.path]})}>提取到库</button>:
+          ['Texture2D','StaticMesh','SkeletalMesh'].includes(obj.kind)&&<button disabled={!project.online || disabled} onClick={()=>plan('export',obj.path)}>导出</button>}</div>)}
       {!rows.length && <p className="hint">没有匹配的对象。</p>}</div></>}
   </>
 }
@@ -72,6 +82,8 @@ export function UnrealView({data, project, select, connect, install, refresh, pl
 export function PlanForm({op, initial, selection, project, data, close, ready}:Props & {
   op:PlanOp,initial?:string,selection:Asset[],project?:Project,data:Overview,ready:(plan:Plan)=>void
 }) {
+  const canBundle=op!=='export'&&selection.some(a=>a.format==='FBX'&&a.ueClass&&a.textureCount>0)
+  const [includeTextures,setIncludeTextures]=useState(canBundle)
   const [target,setTarget]=useState(initial ?? (op==='import'?'/Game/AssetForge':op==='content'?'AF_Shared':''))
   const [projectId,setProjectId]=useState(project?.online?project.id:data.projects.find(p=>p.online)?.id??'')
   const [busy,setBusy]=useState(false)
@@ -81,6 +93,7 @@ export function PlanForm({op, initial, selection, project, data, close, ready}:P
     try {
       const args:Record<string,unknown>={projectId,target:target.trim()}
       if(op!=='export')args.assetIds=selection.map(asset=>asset.id)
+      if(canBundle&&includeTextures)args.includeTextures=true
       ready(await desktop<Plan>(toolNames[op],args))
     }catch(e){setError(String(e))}finally{setBusy(false)}
   }
@@ -91,10 +104,12 @@ export function PlanForm({op, initial, selection, project, data, close, ready}:P
         {data.projects.map(p=><option key={p.id} disabled={!p.online} value={p.id}>{p.name} · {p.engineVersion} · {p.file}{!p.online?'（离线）':''}</option>)}
       </select></label>
       {op!=='export'&&<div className="source-list">{selection.map(a=><div key={a.id}>{a.relativePath} · {size(a.size)}</div>)}</div>}
+      {canBundle&&<><label className="row"><input type="checkbox" checked={includeTextures} onChange={e=>setIncludeTextures(e.target.checked)}/>随 UE 导出的 FBX 一起导入关联贴图</label>
+        {includeTextures&&<p className="hint">共享贴图只导入一次。模型和贴图合计最多 32 个文件。材质蓝图需要在 UE 中还原。</p>}</>}
       <label>{op==='export'?'UE 对象路径':op==='import'?'内容浏览器目录':'插件名称'}
         <input required value={target} placeholder={op==='export'?'/Game/Props/SM_Chair.SM_Chair':undefined} onChange={e=>setTarget(e.target.value)}/></label>
       <p className="hint">{op==='import'?'内容、配置和目标相同且原对象仍存在时复用。遇到同名冲突保留原资产。':
-        op==='export'?'网格导出为 FBX，贴图导出为 TGA。文件进入工程 Saved/AssetForgeBridge/exports 的独立任务目录。':
+        op==='export'?'网格导出为 FBX，贴图导出为 TGA，声波导出为 WAV。文件进入工程 Saved/AssetForgeBridge/exports 的独立任务目录。':
         '从源文件重新生成独立内容插件，保存到工程 Saved/AssetForgeBridge/content 下的版本目录。请用新的 AF_ 名称。'}</p>
       {error&&<p className="error">{error}</p>}
       <footer><button type="button" disabled={busy} onClick={close}>取消</button><button className="primary" disabled={busy||!projectId}>{busy?'正在校验源文件…':'生成计划'}<ArrowRight/></button></footer>
@@ -104,18 +119,22 @@ export function PlanForm({op, initial, selection, project, data, close, ready}:P
 
 export function PlanReview({plan,data,close,submit,disabled,error}:Props & {error:string,plan:Plan,data:Overview,submit:(action:string)=>void,disabled:boolean}){
   const result=plan.result
+  const linked=new Set(plan.linkedTextureIds)
+  const sourceRow=(source:Plan['items'][number])=><div className="item" key={source.assetId}>
+    <strong>{source.name}</strong><p>{data.libraries.find(l=>l.id===source.libraryId)?.path} · {size(source.size)}</p>
+    <code>SHA-256 {source.sha256}</code>
+    {source.existing.length>0 && <p className="green">待核验复用 · {source.existing.join('、')}</p>}
+    {!!source.dependencies.length&&<details><summary>关联文件 · {source.dependencies.length}</summary>
+      {source.dependencies.map(dep=><small key={dep.relativePath}>{dep.relativePath}<br/>{dep.sha256}</small>)}</details>}
+  </div>
   return <Modal close={close} title={actions[plan.operation]+' · '+states[plan.state]}>
     <div className="details">
       <p className="eyebrow">{plan.client==='mcp'?'MCP 请求':'桌面请求'} · {time(plan.createdAt)}</p>
       <h3>{plan.projectName} · UE {plan.engineVersion}</h3>
       <p>{data.projects.find(p=>p.id===plan.projectId)?.file}</p><code>{plan.target}</code>
-      {plan.items.map(source=><div className="item" key={source.assetId}>
-        <strong>{source.name}</strong><p>{data.libraries.find(l=>l.id===source.libraryId)?.path} · {size(source.size)}</p>
-        <code>SHA-256 {source.sha256}</code>
-        {source.existing.length>0 && <p className="green">待核验复用 · {source.existing.join('、')}</p>}
-        {!!source.dependencies.length&&<details><summary>关联文件 · {source.dependencies.length}</summary>
-          {source.dependencies.map(dep=><small key={dep.relativePath}>{dep.relativePath}<br/>{dep.sha256}</small>)}</details>}
-      </div>)}
+      {plan.items.filter(s=>!linked.has(s.assetId)).map(sourceRow)}
+      {linked.size>0&&<details><summary>随模型导入的贴图 · {linked.size} 张</summary>
+        {plan.items.filter(s=>linked.has(s.assetId)).map(sourceRow)}</details>}
       {plan.state==='pending' && <p className="hint">确认后将在目标编辑器中执行。仅复用记录匹配且仍存在的对象，不覆盖同名资源。</p>}
       {error&&<p role="alert" className="error">{error}</p>}
       {disabled&&<p className="hint">正在处理请求，请等待 UE 回执…</p>}
@@ -135,16 +154,19 @@ export function PlanReview({plan,data,close,submit,disabled,error}:Props & {erro
   </Modal>
 }
 
-export function Timeline({plans,select}:{plans:Plan[],select:(plan:Plan)=>void}){
+export function Timeline({data,select,extraction,disabled}:{data:Overview,extraction:ExtractionControls,disabled:boolean,select:(plan:Plan)=>void}){
+  const plans=data.plans
   return <>
     <div className="heading"><div><h1>任务与记录</h1><p>点击任务查看源文件、导入对象和执行回执。</p></div></div>
+    <ExtractionList data={data} disabled={disabled} {...extraction}/>
+    {data.extractions.length>0&&plans.length>0&&<div className="section-heading"><h3>导入与导出计划</h3></div>}
     <div className="entries">{plans.map(plan=>
       <button key={plan.id} className="entry" onClick={()=>select(plan)}>
         {plan.client==='mcp'?<Sparkles/>:<History/>}
         <span className="copy"><strong>{actions[plan.operation]} · {plan.target}</strong>
         <small>{plan.client==='mcp'?'MCP':'桌面'} · {plan.projectName} · UE {plan.engineVersion} · {time(plan.createdAt)}</small></span>
         <span className={'pill '+plan.state}>{states[plan.state]}</span><ChevronRight/></button>)}
-    {!plans.length&&<div className="guide"><h3>暂无任务</h3><p>在资产库选中模型或贴图后即可生成导入计划。AI 提交的请求也会出现在这里，等待确认。</p></div>}</div>
+    {!plans.length&&!data.extractions.length&&<div className="guide"><h3>暂无任务</h3><p>在资产库选中模型或贴图后即可生成导入计划。AI 提交的请求也会出现在这里，等待确认。</p></div>}</div>
   </>
 }
 

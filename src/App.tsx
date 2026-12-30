@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { matchingAssets, previewState, useControl, viewResult, type Args } from './lib/controls'
-import { ArrowLeft, ArrowRight, Box, Boxes, Check, ChevronRight, CircleAlert, Cpu, FileBox, Folder, FolderOpen, FolderPlus, Grid2X2, History, Image, Layers, LibraryBig, List, LoaderCircle, Plug, Plus, RefreshCw, Search, Sparkles, Trash2, X } from 'lucide-react'
+import { ArrowLeft, ArrowRight, Box, Boxes, Check, ChevronRight, CircleAlert, Cpu, FileBox, Folder, FolderOpen, FolderPlus, Grid2X2, History, Image, Layers, LibraryBig, List, LoaderCircle, Music2, Plug, Plus, RefreshCw, Search, Sparkles, Trash2, Workflow, X } from 'lucide-react'
 import { actions, canImport, desktop, size, time, typeLabels } from './lib/bridge'
-import type { Asset, AssetKind, Binding, Overview, Plan, PlanOp, Tool } from './lib/types'
+import type { Asset, AssetKind, Binding, ModelTexture, Extraction, Overview, Plan, PlanOp, Tool } from './lib/types'
 import type { Intent } from './lib/aiCommands'
 import { AgentView, CommandPalette, Modal, PlanForm, PlanReview, Timeline, UnrealView } from './components/Workspace'
 import Preview, { useThumbnails, type Viewer } from './components/Preview'
 import TitleBar from './components/TitleBar'
+import ModelTextures from './components/ModelTextures'
 import './styles.css'
 
 const pages = [
@@ -17,9 +18,9 @@ const pages = [
   {key:'agent',label:'AI 工具',icon:Cpu},
 ] as const
 type Page = typeof pages[number]['key']
-const icons = {static_mesh: Box,texture: Image,material: Layers,unreal: FileBox}
+const icons = {static_mesh: Box,skeletal_mesh: Box,texture: Image,audio: Music2,material: Layers,blueprint: Workflow,level: FileBox,unreal: FileBox}
 const pageSize=60
-const initial:Overview={libraries:[],projects:[],plans:[],version:'0.2.0',executable:''}
+const initial:Overview={extractions:[],libraries:[],projects:[],plans:[],version:'0.2.0',executable:''}
 
 function EmptyLibrary({add,disabled}:{add:()=>void,disabled:boolean}) {
   return <section className="empty-library">
@@ -40,8 +41,9 @@ function EmptyLibrary({add,disabled}:{add:()=>void,disabled:boolean}) {
   </section>
 }
 
-type Remote = {libraryId:string,count:number,skipped:number} | null
+type Remote = {libraryId:string,count:number,attachedTextures:number,skipped:number} | null
 type Job = {op:PlanOp,target?:string,selection:Asset[]}
+type DeleteInfo = {assets:Asset[],textures:{asset:Asset,ownerCount:number,selectedOwnerCount:number,removable:boolean}[]}
 
 export default function App(){
   const [data,setData]=useState<Overview>(initial)
@@ -64,13 +66,29 @@ export default function App(){
   const [form,setForm]=useState<Job>()
   const [plan,setPlan]=useState<Plan>()
   const [remove,setRemove]=useState(false)
+  const [deleteInfo,setDeleteInfo]=useState<DeleteInfo>()
+  const [deleteTextures,setDeleteTextures]=useState(false)
   const [revision,reload]=useState(0)
   const [bindings,setBindings]=useState<Binding[]>([])
+  const [maps,setMaps]=useState<ModelTexture[]>([])
+  const [mapFocus,setMapFocus]=useState<{owner:string,texture:Asset}>()
+  const mapViewer=useRef<Viewer|null>(null)
   const library=data.libraries.find(l=>l.id===libId)??data.libraries[0]
   const project=data.projects.find(p=>p.id===projectId)??data.projects[0]
   const asset=assets.find(a=>a.id===assetId)??assets[0]
+  const activeMap=mapFocus&&page==='assets'&&mapFocus.owner===asset?.id?mapFocus.texture:undefined
+  useEffect(()=>{
+    if(!mapFocus)return
+    if(!activeMap){setMapFocus(undefined);return}
+    const close=(event:KeyboardEvent)=>{
+      if(event.key==='Escape'&&!document.querySelector('dialog[open]'))setMapFocus(undefined)
+    }
+    window.addEventListener('keydown',close)
+    return ()=>window.removeEventListener('keydown',close)
+  },[mapFocus,activeMap])
   const chosen=selection.length?selection:(asset?[asset]:[])
-  const waiting=data.plans.filter(p=>p.state==='pending').length
+  const activeExtractions=useRef(false)
+  const waiting=data.extractions.filter(j=>['queued','running','choosing','indexing'].includes(j.state)).length+data.plans.filter(p=>p.state==='pending').length
   const refreshSeq=useRef(0)
   const lock=useRef(false)
   const blocked=!!busy
@@ -79,6 +97,7 @@ export default function App(){
     const n=++refreshSeq.current
     const updated=await desktop<Overview>('overview')
     if(n===refreshSeq.current){
+      activeExtractions.current=updated.extractions.some(j=>['queued','running','indexing'].includes(j.state))
       setData(updated)
       setLib(id=>updated.libraries.some(l=>l.id===id)?id:updated.libraries[0]?.id??'')
       setProject(id=>updated.projects.some(p=>p.id===id)?id:updated.projects[0]?.id??'')
@@ -116,28 +135,72 @@ export default function App(){
   useEffect(()=>{
     let stale=false
     setBindings([])
-    if(asset)desktop<{bindings:Binding[]}>('check_unreal_import_status',{assetId:asset.id})
-      .then(r=>{if(!stale)setBindings(r.bindings)}).catch(e=>{if(!stale)setError(String(e))})
+    setMaps([])
+    if(asset)desktop<{bindings:Binding[],textures:ModelTexture[]}>('get_asset_manifest',{assetId:asset.id})
+      .then(r=>{if(!stale){setBindings(r.bindings);setMaps(r.textures)}})
+      .catch(e=>{if(!stale)setError(String(e))})
     return ()=>{stale=true}
-  },[asset?.id,revision])
+  },[asset?.id,asset?.textureCount,library?.scannedAt,revision])
   async function work(label:string,fn:()=>Promise<void>){
     if(lock.current)return
     lock.current=true;setBusy(label);setError('');setMessage('')
     try{await fn();await refresh()}catch(e){setError(String(e))}finally{lock.current=false;setBusy('')}
   }
   function switchLibrary(id:string){
-    setLib(id);setPage('assets');setQuery('');setFilter('');setOffset(0);setAsset('');setAssets([]);setSelection([])
+    setMapFocus(undefined);setLib(id);setPage('assets');setQuery('');setFilter('');setOffset(0);setAsset('');setAssets([]);setSelection([])
     setError('');setMessage('')
   }
-  function scan(add=false){
+  function scan(add=false,returnToQueue=false){
     const create=add||!library
     return work(create?'选择文件夹并建立索引':'扫描库内变更',async()=>{
       const summary=await desktop<Remote>(create?'add_library':'scan_library',create?{}:{libraryId:library.id})
       if(!summary)return
-      switchLibrary(summary.libraryId);reload(x=>x+1)
-      setMessage('已索引 '+summary.count.toLocaleString()+' 个资产'+(summary.skipped?'，跳过 '+summary.skipped+' 个链接':''))
+      if(returnToQueue)setPage('plans')
+      else switchLibrary(summary.libraryId)
+      reload(x=>x+1)
+      setMessage('已索引 '+summary.count.toLocaleString()+' 个资产'+(summary.attachedTextures?' · '+summary.attachedTextures+' 张关联贴图':'')+(summary.skipped?'，跳过 '+summary.skipped+' 个链接':''))
     })
   }
+  function viewExtraction(job:Extraction){
+    switchLibrary(job.libraryId)
+    setQuery(job.result.folder?job.result.folder+'/':'')
+    reload(x=>x+1)
+  }
+  function sendExtraction(action:string,args:Record<string,unknown>){
+    void work(action==='set_extraction_target'?'保存默认资产库':'更新提取任务',async()=>{
+      await desktop(action,args)
+      if(action!=='set_extraction_target')setPage('plans')
+    })
+  }
+  const extraction={send:sendExtraction,add:()=>{void scan(true,true)},view:viewExtraction}
+  useEffect(()=>{
+    if(!data.executable)return
+    let stopped=false
+    let timer:number
+    const update=async()=>{
+      try{
+        if(!lock.current&&!document.querySelector('dialog[open]')){
+          const event=await desktop<Extraction|null>('sync_extractions')
+          if(stopped)return
+          if(event||activeExtractions.current)await refresh()
+          if(event&&!stopped&&!lock.current&&!document.querySelector('dialog[open]')){
+            setMessage('');setError('')
+            if(event.result.folder&&event.state==='succeeded'){
+              viewExtraction(event)
+              const result=event.result
+              setMessage((result.reused?'已复用现有批次':'已自动入库')+' · '+(result.visible??result.total)+' 个资产'+(result.attachedTextures?' · '+result.attachedTextures+' 张关联贴图':'')+(result.preservedPackages?' · 含 '+result.preservedPackages+' 个原包':''))
+            }else{
+              setPage('plans')
+              if(event.state==='partial')setMessage('已保留可用文件，查看提取记录中的异常详情。')
+            }
+          }
+        }
+      }catch(e){if(!stopped)setError(String(e))}
+      finally{if(!stopped)timer=window.setTimeout(update,activeExtractions.current?900:2300)}
+    }
+    void update()
+    return ()=>{stopped=true;clearTimeout(timer)}
+  },[data.executable,refresh])
   function connect(update=false){
     return work('连接编辑器并读取资产注册表',async()=>{
       const result=await desktop<{projectId:string,engineVersion:string,total?:number,warning?:string,registryLoading:boolean}|null>(
@@ -156,7 +219,7 @@ export default function App(){
   function openPlan(op:PlanOp,target?:string){
     setError('');setMessage('')
     if(op!=='export'&&(!chosen.length||chosen.some(a=>!canImport(a)))){
-      setError('请先在库中选择源模型或贴图。UE 原生文件只做索引。');setPage('assets');return
+      setError('请选择源模型、贴图或 WAV。UE 原包仅用于归档。');setPage('assets');return
     }
     if(!data.projects.some(p=>p.online)){setPage('ue');setMessage('请先打开并连接目标 UE 工程，资产选择会保留。');return}
     setForm({op,target,selection:chosen})
@@ -183,6 +246,22 @@ export default function App(){
       const r=await desktop<{asset:Asset,dependencies:unknown[]}>('inspect_asset',{assetId:asset.id})
       setAssets(list=>list.map(a=>a.id===r.asset.id?r.asset:a))
       setMessage(r.asset.name+' · 已计算 SHA-256 · '+r.dependencies.length+' 个外部依赖')
+    })
+  }
+  async function openDelete(ids:Asset[]){
+    if(!ids.length)return
+    setError('');setMessage('')
+    try{
+      const info=await desktop<DeleteInfo>('delete_candidates',{assetIds:ids.map(a=>a.id)})
+      setDeleteTextures(false);setDeleteInfo(info)
+    }catch(e){setError(String(e))}
+  }
+  function confirmDelete(){
+    if(!deleteInfo)return
+    void work('移动到资产库回收站',async()=>{
+      const result=await desktop<{deleted:number,keptTextures:number}>('delete_assets',{assetIds:deleteInfo.assets.map(a=>a.id),deleteTextures})
+      setDeleteInfo(undefined);setAsset('');setSelection([]);setMapFocus(undefined);reload(x=>x+1)
+      setMessage('已移入资产库回收站 · '+result.deleted+' 个文件'+(result.keptTextures?' · 保留 '+result.keptTextures+' 张共享贴图':''))
     })
   }
   async function run(intent:Intent) {
@@ -226,8 +305,9 @@ export default function App(){
       return {
         online:true,version:data.version,page,dialog,planId:plan?.id,busy:blocked,
         libraryId:library?.id,projectId:project?.id,assetId:asset?.id,selected:selection.map(a=>a.id),
-        query,kind:filter||null,layout:view,offset,total,pending:waiting,
-        preview:page==='assets'?previewState(viewer.current):null,
+        query,kind:filter||null,layout:view,offset,total,pending:waiting,extractions:data.extractions.slice(0,5).map(j=>({id:j.id,state:j.state,total:j.result.total})),
+        preview:page==='assets'?previewState(activeMap?mapViewer.current:viewer.current):null,
+        attachedTextureId:activeMap?.id,
         visible:page==='assets'?matchingAssets(assets,asset?.id):[]
       }
     }
@@ -268,24 +348,27 @@ export default function App(){
     if(name==='preview_asset'||name==='select_assets'){
       const ids=name==='select_assets'?args.assetIds!:[args.assetId!]
       if(!ids.length){flushSync(()=>setSelection([]));return {selected:[]}}
-      const result=await desktop<{assets:Asset[],chosen:Asset[],offset:number,total:number}>('locate_assets',{assetIds:ids})
+      const result=await desktop<{assets:Asset[],chosen:Asset[],owner?:Asset,offset:number,total:number}>('locate_assets',{assetIds:ids})
       const first=result.chosen[0]
-      if(name==='select_assets'&&result.chosen.some(a=>!canImport(a)))throw Error('批量选择仅适用于模型和贴图')
-      const same=page==='assets'&&first.id===asset?.id
+      if(name==='select_assets'&&result.chosen.some(a=>!canImport(a)))throw Error('批量选择仅适用于源模型、贴图和 WAV')
+      const parent=result.owner&&page==='assets'&&asset&&maps.some(m=>m.id===first.id)?asset:result.owner??first
+      const same=page==='assets'&&parent.id===asset?.id
       flushSync(()=>{
         if(!same){
           switchLibrary(first.libraryId)
-          setAssets(result.assets);setAsset(first.id);setOffset(result.offset);setTotal(result.total)
+          setAssets(result.assets);setAsset(parent.id);setOffset(result.offset);setTotal(result.total)
         }
+        setMapFocus(result.owner?{owner:parent.id,texture:first}:undefined)
         if(name==='select_assets')setSelection(result.chosen)
       })
       document.querySelector('.card.selected')?.scrollIntoView({block:'nearest'})
       if(name==='select_assets')return {assetId:first.id,selected:ids,libraryId:first.libraryId}
-      return viewResult(viewer,first.id,args)
+      return viewResult(result.owner?mapViewer:viewer,first.id,args)
     }
     if(name==='set_preview_camera'||name==='capture_preview'){
-      if(page!=='assets'||!asset||args.assetId&&args.assetId!==asset.id)throw Error('请先用 preview_asset 打开目标资产')
-      return viewResult(viewer,asset.id,{...args,capture:name==='capture_preview'||args.capture})
+      const target=activeMap??asset
+      if(page!=='assets'||!target||args.assetId&&args.assetId!==target.id)throw Error('请先用 preview_asset 打开目标资产')
+      return viewResult(activeMap?mapViewer:viewer,target.id,{...args,capture:name==='capture_preview'||args.capture})
     }
     throw Error('不支持该界面命令')
   }
@@ -294,39 +377,40 @@ export default function App(){
   const browser=<>
     <div className="heading">
       <div><h1>{library?.name??'资产浏览'}</h1>
-      <p title={library?.path}>{library?library.count.toLocaleString()+' 个资产 · '+size(library.bytes)+' · '+time(library.scannedAt)+' 扫描':'本地资产库'}</p></div>
+      <p title={library?.path}>{library?library.count.toLocaleString()+' 个资产'+(library.attachedTextures?' · '+library.attachedTextures.toLocaleString()+' 张关联贴图':'')+' · '+size(library.bytes)+' · '+time(library.scannedAt)+' 扫描':'本地资产库'}</p></div>
       {library&&<div className="row"><button onClick={()=>scan()} disabled={blocked}><RefreshCw/>扫描变更</button>
       <button className="icon" title="移出库列表" aria-label="移出库列表" onClick={()=>setRemove(true)} disabled={blocked}><Trash2/></button></div>}
     </div>
     {!library?<EmptyLibrary add={()=>scan(true)} disabled={blocked}/>:<>
-      <div className="search"><Search/><input placeholder="搜索文件名、格式或相对路径" value={query}
+      <div className="search"><Search/><input placeholder="搜索文件名、格式、UE 类名或相对路径" value={query}
         onChange={e=>{setQuery(e.target.value);setOffset(0);setSelection([])}}/>
         {query&&<button className="icon" onClick={()=>{setQuery('');setOffset(0)}}><X/></button>}</div>
-      <div className="toolbar"><div className="row tabs">
+      <div className="toolbar"><div className="row tabs type-tabs">
         {(['',...Object.keys(typeLabels)] as (AssetKind|'')[]).map(k=><button key={k} className={filter===k?'active':''}
-          onClick={()=>{setFilter(k);setOffset(0);setSelection([])}}>{k?typeLabels[k]:'全部'}</button>)}
+          onClick={()=>{setFilter(k);setOffset(0);setSelection([])}}>{k==='texture'?'独立贴图':k?typeLabels[k]:'全部'}</button>)}
         </div><div className="row tabs"><button className={view==='grid'?'active':''} aria-label="网格" onClick={()=>setView('grid')}><Grid2X2/></button>
         <button className={view==='list'?'active':''} aria-label="列表" onClick={()=>setView('list')}><List/></button></div>
       </div>
       {selection.length>0 && <div className="selection"><strong>已选择 {selection.length} 项</strong><div className="row">
         <button onClick={()=>openPlan('import')}>批量导入</button><button onClick={()=>openPlan('content')}>内容插件</button>
+        <button className="danger" onClick={()=>void openDelete(selection)}><Trash2/>删除</button>
         <button aria-label="清空选择" className="icon" onClick={()=>setSelection([])}><X/></button></div></div>}
       <div className={'cards '+view}>
         {assets.map(a=>{
-          const Icon=icons[a.kind]
+          const Icon=icons[a.kind]??FileBox
           const thumb=thumbnails[a.id]
           const checked=selection.some(x=>x.id===a.id)
           return <div className={'card '+(a.id===asset?.id?'selected ':'')+(checked?'checked':'')} key={a.id} data-asset={a.id}>
-            <button className="card-body" title={a.relativePath} onClick={event=>{if(event.ctrlKey&&canImport(a))toggle(a);else setAsset(a.id)}}>
+            <button className="card-body" title={a.relativePath} onClick={event=>{setMapFocus(undefined);if(event.ctrlKey&&canImport(a))toggle(a);else setAsset(a.id)}}>
               <div className={'thumb '+a.kind}>{thumb?<img src={thumb} alt=""/>:<Icon size={30} strokeWidth={1.35}/>}
-                <small>{a.format}</small></div>
+                <small>{a.format}</small>{a.textureCount>0&&<span className="map-count" title={a.textureCount+' 张关联贴图'}><Image/>{a.textureCount}</span>}</div>
               <div className="copy"><strong>{a.name}</strong><small>{typeLabels[a.kind]} · {size(a.size)}</small></div>
             </button>
             {canImport(a)&&<button aria-label={'勾选 '+a.name} aria-pressed={checked} className="picker" onClick={()=>toggle(a)}>{checked&&<Check/>}</button>}
           </div>
         })}
       </div>
-      {!assets.length&&<p className="hint center">{query||filter?'没有匹配项，试试其他关键词或分类。':'库内没有可识别的模型或贴图。'}</p>}
+      {!assets.length&&<p className="hint center">{filter==='texture'&&!query&&library.attachedTextures?'没有独立贴图。模型使用的贴图可在模型详情中查看。':query||filter?'没有匹配项，试试其他关键词或分类。':'库内没有可识别的资产。'}</p>}
       {total>pageSize&&<div className="pagination"><button disabled={!offset} onClick={()=>setOffset(x=>x-pageSize)}><ArrowLeft/>上一页</button>
         <span>{offset+1} – {Math.min(offset+pageSize,total)} / {total}</span>
         <button disabled={offset+pageSize>=total} onClick={()=>setOffset(x=>x+pageSize)}>下一页<ArrowRight/></button></div>}
@@ -363,27 +447,45 @@ export default function App(){
         {!busy&&<button className="icon" onClick={()=>{setError('');setMessage('')}} aria-label="关闭提示"><X/></button>}
       </div>}
       {page==='assets'?browser:page==='ue'?
-        <UnrealView data={data} project={project} select={setProject} install={install} connect={()=>connect()} refresh={()=>connect(true)} plan={openPlan} disabled={blocked}/>:
-        page==='plans'?<Timeline plans={data.plans} select={setPlan}/>:<AgentView channel={channel} profile={data.profile} tools={tools} executable={data.executable} open={()=>setPalette(true)}/>}
+        <UnrealView extraction={extraction} data={data} project={project} select={setProject} install={install} connect={()=>connect()} refresh={()=>connect(true)} plan={openPlan} disabled={blocked}/>:
+        page==='plans'?<Timeline extraction={extraction} data={data} disabled={blocked} select={setPlan}/>:<AgentView channel={channel} profile={data.profile} tools={tools} executable={data.executable} open={()=>setPalette(true)}/>}
     </main>
     {page==='assets'&&<aside className="inspector">
       <h3>预览与详情</h3>
-      {asset?<><Preview key={previewKey} asset={asset} thumbnail={remember} viewer={viewer}/>
+      {asset?<><div className="model-surface">
+          <div aria-hidden={!!activeMap} style={activeMap?{visibility:'hidden'}:undefined}>
+            <Preview key={previewKey} asset={asset} poster={thumbnails[asset.id]} thumbnail={remember} viewer={viewer}/>
+          </div>
+          {activeMap&&<div className="map-focus">
+            <Preview key={activeMap.id} asset={activeMap} thumbnail={remember} viewer={mapViewer}/>
+            <button className="return-model" onClick={()=>setMapFocus(undefined)} title="返回模型预览 · Esc"><ArrowLeft/>返回模型</button>
+          </div>}
+        </div>
+        {activeMap&&<div className="map-info row"><div className="copy">
+          <strong title={activeMap.relativePath}>{activeMap.relativePath.split('/').pop()}</strong>
+          <small>{activeMap.format} · {size(activeMap.size)}</small>
+        </div><button className="icon" title="在文件夹中显示贴图" onClick={()=>work('定位贴图',async()=>{await desktop('reveal_asset',{assetId:activeMap.id})})}><FolderOpen/></button></div>}
         <div className="section-heading">
           <h2>{asset.name}</h2>
-          <button className="icon" title="在文件夹中显示" onClick={()=>work('定位源文件',async()=>{await desktop('reveal_asset',{assetId:asset.id})})}><FolderOpen/></button>
+          <div className="row"><button className="icon" title="在文件夹中显示" onClick={()=>work('定位源文件',async()=>{await desktop('reveal_asset',{assetId:asset.id})})}><FolderOpen/></button>
+          <button className="icon danger" title="删除资产" aria-label="删除资产" onClick={()=>void openDelete([asset])}><Trash2/></button></div>
         </div>
+        <ModelTextures items={maps} active={activeMap?.id} enabled={!blocked&&!form&&!plan&&!palette}
+          select={texture=>{setMapFocus(texture?{owner:asset.id,texture}:undefined);document.querySelector('.inspector')?.scrollTo(0,0)}}/>
         <p className="path">{asset.relativePath}</p>
         <dl><dt>类型</dt><dd>{typeLabels[asset.kind]} · {asset.format}</dd>
+          {asset.ueClass&&<><dt>UE 类名</dt><dd title={asset.ueClass}>{asset.ueClass}</dd><dt>源版本</dt><dd>UE {asset.ueVersion}</dd></>}
           <dt>文件大小</dt><dd>{size(asset.size)}</dd>
           <dt>修改时间</dt><dd>{time(asset.modifiedAt/1000)}</dd>
+          <dt>资产 ID</dt><dd><code className="asset-id" title="永久资产 ID">{asset.id}</code></dd>
         </dl>
+        {asset.uePath&&<p className="path ue-origin" title="UE 源对象">{asset.uePath}</p>}
         {asset.contentHash?<div className="hash"><small>SHA-256</small><code>{asset.contentHash}</code></div>:
           <button className="full" disabled={blocked} onClick={inspect}><Search/>检查哈希与依赖</button>}
         <div className="plan-shortcuts">
           {selection.length>0&&<p className="hint">操作范围为已勾选的 {selection.length} 项</p>}
           {(['import','content'] as PlanOp[]).map(op=><button key={op} className={op==='import'?'primary':''} disabled={blocked||chosen.some(a=>!canImport(a))} onClick={()=>openPlan(op)}>{op==='import'?<Plug/>:<Boxes/>}{actions[op]}</button>)}
-          {!canImport(asset)&&<p className="hint">该格式仅索引。请选取源模型或贴图发起导入。</p>}
+          {!canImport(asset)&&<p className="hint">{asset.format==='UASSET'||asset.format==='UMAP'?'原包仅归档。还原材质或蓝图需要兼容的 UE 工程及其依赖。':'该格式仅索引。'}</p>}
         </div>
         <h4>已验证的导入记录</h4>
         {bindings.length===0&&<p className="hint">暂无导入记录</p>}
@@ -402,6 +504,23 @@ export default function App(){
     {palette&&<CommandPalette run={run} close={()=>setPalette(false)}/>}
     {form&&<PlanForm op={form.op} initial={form.target} selection={form.selection} project={project} data={data} close={()=>setForm(undefined)} ready={ready}/>}
     {plan&&<PlanReview plan={plan} data={data} close={()=>setPlan(undefined)} submit={submit} disabled={blocked} error={error}/>}
+    {deleteInfo&&<Modal title="删除资产" close={()=>setDeleteInfo(undefined)}>
+      <p>选中的文件会移动到该资产库的回收站，源文件不会直接销毁。永久资产 ID 会保留在索引中。</p>
+      <div className="delete-list">{deleteInfo.assets.map(item=><div className="item" key={item.id}>
+        <strong>{item.name}</strong><small>{item.relativePath} · {typeLabels[item.kind]} · {size(item.size)}</small><code>ID {item.id}</code>
+      </div>)}</div>
+      {deleteInfo.textures.length>0&&<>
+        <h4>模型关联贴图</h4>
+        <div className="delete-list">{deleteInfo.textures.map(({asset:item,ownerCount,selectedOwnerCount,removable})=><div className="item" key={item.id}>
+          <strong>{item.name}</strong><small>{item.relativePath} · {ownerCount} 个模型使用，当前选择 {selectedOwnerCount} 个</small>
+          <code>ID {item.id}</code>{!removable&&<small className="hint">仍有未选中的模型使用，将保留</small>}
+        </div>)}</div>
+        <label className="row delete-choice"><input type="checkbox" checked={deleteTextures} onChange={e=>setDeleteTextures(e.target.checked)} disabled={!deleteInfo.textures.some(t=>t.removable)}/>
+          同时移入可删除的关联贴图{deleteInfo.textures.some(t=>!t.removable)&&<small>共享贴图会自动保留</small>}</label>
+      </>}
+      <p className="hint">回收站位于库根目录的 .assetforge/trash。删除后可从那里恢复文件，再扫描资产库。</p>
+      <footer><button onClick={()=>setDeleteInfo(undefined)}>取消</button><button className="danger" onClick={confirmDelete}>确认移入回收站</button></footer>
+    </Modal>}
     {remove&&library&&<Modal title="移出资产库" close={()=>setRemove(false)}>
       <p>从列表移出「{library.name}」并清除它的本地索引。文件夹里的源文件会保留。</p>
       <code>{library.path}</code>

@@ -1,11 +1,14 @@
 mod bridge;
 mod catalog;
 mod control;
+mod extraction;
+mod fbx;
 mod mcp;
 mod plans;
 mod preview;
 #[cfg(test)]
 mod tests;
+mod ue_index;
 
 use plans::string;
 use serde_json::{json, Value};
@@ -74,8 +77,15 @@ fn dispatch(app: &AppHandle, action: &str, args: &Value) -> Af<Value> {
         "read_plan" => plans::status(&db, string(args, "planId")?, true),
         "overview" => Ok(
             json!({"libraries":catalog::libraries(&db,true)?,"projects":bridge::projects(&db,true)?,
-            "plans":plans::recent(&db)?,"version":env!("CARGO_PKG_VERSION"),"executable":std::env::current_exe()?,"profile":PROFILE.get()}),
+            "plans":plans::recent(&db)?,"extractions":extraction::recent(&db)?,"version":env!("CARGO_PKG_VERSION"),"executable":std::env::current_exe()?,"profile":PROFILE.get()}),
         ),
+        "sync_extractions" => extraction::sync(&mut db),
+        "extract_ue" => extraction::start(&db, args),
+        "manage_extraction" => extraction::action(&db, args),
+        "set_extraction_target" => {
+            extraction::remember(&db, string(args, "projectId")?, string(args, "libraryId")?)?;
+            Ok(Value::Null)
+        }
         "add_library" => {
             let Some(selected) = app
                 .dialog()
@@ -94,9 +104,14 @@ fn dispatch(app: &AppHandle, action: &str, args: &Value) -> Af<Value> {
         }
         "forget_library" => {
             let id = string(args, "libraryId")?;
+            if db.query_row("SELECT EXISTS(SELECT 1 FROM extractions WHERE library=? AND state IN ('queued','running','indexing'))",[id],|r|r.get::<_,bool>(0))?{
+                return Err("该库正在提取资产，请完成或取消任务后移除".into())
+            }
             db.execute("DELETE FROM libraries WHERE id=?", [id])?;
             Ok(json!({"removed":true}))
         }
+        "delete_candidates" => catalog::delete_candidates(&db, args),
+        "delete_assets" => catalog::delete_assets(&mut db, args),
         "connect_ue" => {
             let Some(file) = pick_project(app)? else {
                 return Ok(Value::Null);
@@ -173,12 +188,20 @@ async fn desktop(app: AppHandle, action: String, args: Value) -> Result<Value, S
 fn command_line() -> Af<bool> {
     let mut args = std::env::args().skip(1).peekable();
     let mut mcp = false;
+    let mut extraction_id = None;
     let mut tool = None;
     let mut payload = None;
     let mut access = mcp::Access::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--mcp" => mcp = true,
+            "--ue-extract" => {
+                extraction_id = Some(
+                    args.next()
+                        .filter(|s| bridge::valid_id(s))
+                        .ok_or("选区编号无效")?,
+                )
+            }
             "--allow-ui" => access.ui = true,
             "--allow-plans" => access.plans = true,
             "--open-command" => OPEN_COMMAND.store(true, Ordering::Relaxed),
@@ -199,6 +222,21 @@ fn command_line() -> Af<bool> {
             }
             _ => return Err(format!("未知参数 {arg}").into()),
         }
+    }
+    if let Some(id) = extraction_id {
+        if mcp
+            || tool.is_some()
+            || payload.is_some()
+            || access.ui
+            || access.plans
+            || OPEN_COMMAND.load(Ordering::Relaxed)
+        {
+            return Err("UE 选区不能混用命令行工具参数".into());
+        }
+        let db = catalog::open(&database_path()?)?;
+        extraction::handoff(&db, &id)?;
+        control::call(&db, "open_workspace", &json!({}))?;
+        return Ok(true);
     }
     if mcp && tool.is_some() || tool.is_none() && payload.is_some() {
         return Err("请用 --mcp 或 --call 工具名 --args JSON".into());

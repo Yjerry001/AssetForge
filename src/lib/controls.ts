@@ -45,7 +45,7 @@ export async function viewResult(local:{current:Viewer|null},assetId:string,args
 }
 
 export function matchingAssets(rows:Asset[],current?:string){
-  return rows.map(a=>({id:a.id,name:a.name,format:a.format,active:a.id===current}))
+  return rows.map(a=>({id:a.id,name:a.name,format:a.format,kind:a.kind,textureCount:a.textureCount,ueClass:a.ueClass,active:a.id===current}))
 }
 
 // Bind exactly once per window. The handler ref always sees committed React state,
@@ -66,12 +66,15 @@ export function useControl(enabled:boolean,handle:Handler){
         return
       }
       if(!read)running=true
+      let reply:{id:string,result?:Record<string,unknown>,error?:string}
       try{
-        const result=await handler.current(name,args)
-        await desktop('control_reply',{id,result})
+        reply={id,result:await handler.current(name,args)}
       }catch(error){
-        await desktop('control_reply',{id,error:String(error)}).catch(()=>{})
+        reply={id,error:String(error)}
       }finally{if(!read)running=false}
+      // A client may send its next command as soon as the native pipe is written.
+      // Release the JS handler before publishing the reply to that pipe.
+      await desktop('control_reply',reply).catch(()=>{})
     }).then(async unlisten=>{
       if(closed){unlisten();return}
       stop=unlisten

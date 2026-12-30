@@ -21,12 +21,17 @@ private:
     void RemoveContentBrowserMenus();
     TSharedRef<FExtender> ExtendAssetContextMenu(const TArray<FAssetData>& SelectedAssets);
     TSharedRef<FExtender> ExtendPathContextMenu(const TArray<FString>& SelectedPaths);
-    void AddImportEntries(FMenuBuilder& MenuBuilder, FString Destination);
+    void AddImportEntries(FMenuBuilder& MenuBuilder, FString Destination, TArray<FString> Paths, bool bFolders);
     void ImportFromDialog(FString Destination, bool bFolder, bool bLink);
     void QueueSourceImports(const TArray<TPair<FString, FString>>& Sources);
     bool QueueSourceImportBatch(const TArray<TPair<FString, FString>>& Sources);
     void QueueLinkImports(const TArray<TPair<FString, FString>>& Sources);
     bool QueueLinkImportBatch(const TArray<TPair<FString, FString>>& Sources);
+    void RequestExtraction(TArray<FString> Paths, bool bFolders, bool bMeshes);
+    void LaunchDesktop(const FString& Arguments) const;
+    void PublishResult(const FString& Id, const TSharedRef<class FJsonObject>& Result, const FString& Op, bool bOk);
+    TFunction<bool()> ActiveExtraction;
+    double NextPoll = 0;
     void OpenAssetForge() const;
 
     FString Root;

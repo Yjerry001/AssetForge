@@ -36,12 +36,12 @@ pub fn tools(access: impl Into<Access>) -> Vec<Value> {
         &[],
         true,
     );
-    push("search_assets","Search the local index by filename, relative path or type. Pass an optional libraryId and offset.",
-       json!({"libraryId":id,"kind":{"type":"string","enum":["static_mesh","texture","material","unreal"]},"query":query,
+    push("search_assets","Search visible library assets. Attached texture names return their models. The texture filter lists standalone images.",
+       json!({"libraryId":id,"kind":{"type":"string","enum":crate::ue_index::KINDS},"query":query,
          "limit":{"type":"integer","minimum":1,"maximum":200},"offset":{"type":"integer","minimum":0}}),&[],true);
     push(
         "get_asset_manifest",
-        "Read indexed metadata, relative path and project bindings by asset ID.",
+        "Read indexed metadata, attached texture assets, UE slots and project bindings by asset ID.",
         asset.clone(),
         &["assetId"],
         true,
@@ -92,12 +92,13 @@ pub fn tools(access: impl Into<Access>) -> Vec<Value> {
     );
     if access.plans {
         let ids = json!({"type":"array","minItems":1,"maxItems":32,"items":id});
+        let include_textures = json!({"type":"boolean","default":false,"description":"Include linked TGA files from UE-exported FBX models. Shared files are imported once. 32 files maximum including textures."});
         push("prepare_import_plan","Submit a local review plan to import indexed sources. Target is a /Game folder. Only a person in AssetForge can approve it.",
-            json!({"projectId":id,"assetIds":ids,"target":{"type":"string","pattern":"^/Game(/|$)"}}),&["projectId","assetIds","target"],false);
-        push("prepare_export_plan","Request review of a UE mesh or texture export. Target is a /Game object path. Never writes directly to a chosen filesystem path.",
+            json!({"projectId":id,"assetIds":ids,"includeTextures":include_textures,"target":{"type":"string","pattern":"^/Game(/|$)"}}),&["projectId","assetIds","target"],false);
+        push("prepare_export_plan","Request review of a UE mesh, texture or SoundWave export. Target is a /Game object path. Never writes directly to a chosen filesystem path.",
             json!({"projectId":id,"target":{"type":"string","pattern":"^/Game/"}}),&["projectId","target"],false);
         push("prepare_content_plugin","Request a version-specific content plugin from indexed sources. Target is a new name such as AF_Props.",
-            json!({"projectId":id,"assetIds":ids,"target":{"type":"string","pattern":"^AF_[A-Za-z0-9_]{1,45}$"}}),&["projectId","assetIds","target"],false);
+            json!({"projectId":id,"assetIds":ids,"includeTextures":include_textures,"target":{"type":"string","pattern":"^AF_[A-Za-z0-9_]{1,45}$"}}),&["projectId","assetIds","target"],false);
     }
     if access.ui {
         tools.extend(crate::control::tools());
@@ -174,7 +175,9 @@ pub fn call(
         "search_assets" => catalog::search(db, args),
         "get_asset_manifest" => {
             let id = asset_id()?;
-            Ok(json!({"asset":catalog::get(db,id)?,"bindings":plans::bindings(db,id)?["bindings"]}))
+            Ok(
+                json!({"asset":catalog::get(db,id)?,"textures":catalog::textures(db,id)?,"unreal":crate::ue_index::detail(db,id)?,"bindings":plans::bindings(db,id)?["bindings"]}),
+            )
         }
         "inspect_asset" => {
             let asset = catalog::inspect(db, asset_id()?)?;
@@ -267,7 +270,7 @@ fn tool_result(mut result: Value) -> Value {
         .and_then(|map| map.remove("imageUrl"));
     let mut content = vec![json!({"type":"text","text":result.to_string()})];
     if let Some(url) = image.as_ref().and_then(Value::as_str) {
-        for format in ["png", "webp"] {
+        for format in ["png", "webp", "jpeg"] {
             if let Some(data) = url.strip_prefix(&format!("data:image/{format};base64,")) {
                 content
                     .push(json!({"type":"image","data":data,"mimeType":format!("image/{format}")}));

@@ -37,6 +37,8 @@ struct Plan {
     session_id: String,
     target: String,
     items: Vec<Source>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    linked_texture_ids: Vec<String>,
     created_at: i64,
     client: String,
 }
@@ -48,7 +50,7 @@ pub fn string<'a>(v: &'a Value, name: &str) -> Af<&'a str> {
         .ok_or_else(|| format!("缺少有效参数 {name}").into())
 }
 
-fn valid_folder(path: &str) -> bool {
+pub(crate) fn valid_folder(path: &str) -> bool {
     if path == "/Game" {
         return true;
     }
@@ -62,7 +64,7 @@ fn valid_folder(path: &str) -> bool {
         })
 }
 
-fn valid_target(op: &str, t: &str) -> bool {
+pub(crate) fn valid_target(op: &str, t: &str) -> bool {
     match op {
         "import" => valid_folder(t),
         "export" => {
@@ -86,8 +88,11 @@ fn valid_target(op: &str, t: &str) -> bool {
 
 fn source(db: &Connection, editor: &Editor, op: &str, target: &str, id: &str) -> Af<Source> {
     let asset = catalog::get(db, id)?;
-    if !matches!(asset.kind.as_str(), "texture" | "static_mesh") {
-        return Err("请用原始模型或贴图，不能直接跨工程导入 .uasset 和地图".into());
+    if !matches!(
+        asset.format.as_str(),
+        "GLB" | "GLTF" | "FBX" | "OBJ" | "PNG" | "JPG" | "JPEG" | "TGA" | "EXR" | "HDR" | "WAV"
+    ) {
+        return Err("请用源模型、贴图或 WAV，不能直接跨工程导入 .uasset 和地图".into());
     }
     let asset = catalog::inspect(db, id)?;
     if asset.size == 0 {
@@ -133,17 +138,58 @@ pub fn prepare(db: &Connection, op: &str, args: &Value, client: &str) -> Af<Valu
     }
     let editor = Editor::open(db, project)?;
     let mut items = vec![];
+    let mut linked_texture_ids = vec![];
     if op != "export" {
         let ids = args["assetIds"].as_array().ok_or("需要 assetIds")?;
         if !(1..=32).contains(&ids.len()) {
             return Err("请选择 1 至 32 个源资产".into());
         }
         let mut seen = HashSet::new();
+        let mut selected = HashSet::new();
         for id in ids {
-            let item = source(db, &editor, op, target, id.as_str().ok_or("资产 ID 无效")?)?;
+            let id = id.as_str().ok_or("资产 ID 无效")?;
+            if !selected.insert(id.to_owned()) {
+                continue;
+            }
+            let item = source(db, &editor, op, target, id)?;
             if seen.insert(item.fingerprint.clone()) {
                 items.push(item);
             }
+        }
+        if args["includeTextures"] == true {
+            // UE exports sidecar TGAs separately from the FBX. Include only
+            // declared files from the reviewed models, never folder neighbors.
+            let mut linked = Vec::new();
+            for model in &items {
+                if model.dependencies.is_empty() {
+                    continue;
+                }
+                for (id, name) in catalog::ue_model_textures(db, &model.asset_id)? {
+                    if !selected.insert(id.clone()) {
+                        continue;
+                    }
+                    let expected = model
+                        .dependencies
+                        .iter()
+                        .find(|dep| dep["relativePath"] == name)
+                        .ok_or("贴图关联已变化，请重新扫描资产库")?;
+                    let texture = source(db, &editor, op, target, &id)?;
+                    if expected["sha256"] != texture.sha256 {
+                        return Err("贴图在生成计划时已变化，请重试".into());
+                    }
+                    if seen.insert(texture.fingerprint.clone()) {
+                        linked_texture_ids.push(id);
+                        linked.push(texture);
+                        if items.len() + linked.len() > 32 {
+                            return Err(
+                                "模型和关联贴图合计超过 32 个文件，请分批导入或取消随附贴图".into(),
+                            );
+                        }
+                    }
+                }
+            }
+            linked.append(&mut items);
+            items = linked;
         }
     }
     let id = fresh_id();
@@ -164,6 +210,7 @@ pub fn prepare(db: &Connection, op: &str, args: &Value, client: &str) -> Af<Valu
         client: client.to_string(),
         target: target.to_string(),
         items,
+        linked_texture_ids,
     };
     db.execute("INSERT INTO plans (id,project,op,state,created,client,body) VALUES (?,?,?,'pending',?,?,?)",
                 params![id,project,op,plan.created_at,client,serde_json::to_string(&plan)?])?;
@@ -304,7 +351,7 @@ fn validate_output(root: &Path, p: &Plan, reply: &Value) -> Af<PathBuf> {
         let name = out.file_name().ok_or("导出文件名无效")?;
         if !matches!(
             out.extension().and_then(|s| s.to_str()),
-            Some("tga" | "fbx")
+            Some("tga" | "fbx" | "wav")
         ) {
             return Err("导出格式无效".into());
         }

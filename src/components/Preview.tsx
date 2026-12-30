@@ -5,7 +5,7 @@ import { desktop, size } from '../lib/bridge'
 import type { Asset, PreviewFiles } from '../lib/types'
 import type * as Three from 'three'
 
-const textures = ['PNG', 'JPG', 'JPEG', 'TGA']
+const textures = ['PNG', 'JPG', 'JPEG', 'TGA', 'WEBP', 'BMP']
 const models = ['GLB', 'GLTF', 'FBX', 'OBJ']
 
 const directions = {
@@ -50,6 +50,83 @@ function release(model: Three.Object3D) {
   })
 }
 
+// FBX cannot describe an arbitrary UE graph. Only preview maps that the
+// exporting material slot actually references; never match across the library.
+async function applyUnrealMaps(THREE:typeof Three, model:Three.Object3D,files:PreviewFiles,
+  fetchSource:(path:string)=>Promise<ArrayBuffer>,signal:AbortSignal) {
+  if(!files.slots?.length)return
+  const slots=files.slots
+  const {TGALoader}=await import('three/addons/loaders/TGALoader.js')
+  const cache=new Map<string,Three.DataTexture>()
+  let errors=0
+  async function map(path:string|undefined,srgb=false) {
+    if(!path||!Object.prototype.hasOwnProperty.call(files.dependencies,path))return null
+    const key=path+':'+srgb
+    const previous=cache.get(key)
+    if(previous)return previous
+    signal.throwIfAborted()
+    try{
+      const bytes=await fetchSource(files.dependencies[path])
+      signal.throwIfAborted()
+      const header=new DataView(bytes)
+      const w=header.getUint16(12,true),h=header.getUint16(14,true)
+      if(!w||!h||w*h>64*1024*1024)throw Error('TGA 尺寸超过解码上限')
+      const decoded=new TGALoader().parse(bytes) as {data:Uint8Array,width:number,height:number}
+      const tex=new THREE.DataTexture(decoded.data,decoded.width,decoded.height)
+      tex.flipY=true
+      tex.wrapS=tex.wrapT=THREE.RepeatWrapping
+      tex.magFilter=THREE.LinearFilter
+      tex.minFilter=THREE.LinearMipmapLinearFilter
+      tex.generateMipmaps=true
+      tex.colorSpace=srgb?THREE.SRGBColorSpace:THREE.NoColorSpace
+      tex.needsUpdate=true
+      cache.set(key,tex)
+      return tex
+    }catch(e){
+      if(signal.aborted)throw e
+      errors++
+      return null
+    }
+  }
+  const meshes:Three.Mesh[]=[]
+  model.traverse(node=>{if((node as Three.Mesh).isMesh)meshes.push(node as Three.Mesh)})
+  const clean=(s:string)=>s.replace(/[^a-z0-9]/ig,'').toLowerCase()
+  for(const mesh of meshes){
+    const materials=Array.isArray(mesh.material)?mesh.material:[mesh.material]
+    for(const [i,mat] of materials.entries()){
+      if(!mat)continue
+      const slot=slots.find(s=>mat.name&&(clean(s.material)===clean(mat.name)||clean(s.slot)===clean(mat.name)))
+        ??slots.find(s=>s.index===i)
+      if(!slot)continue
+      if(!slot.textures.length){
+        if(slot.translucent){mat.transparent=true;mat.opacity=0.32;mat.depthWrite=false}
+        continue
+      }
+      const find=(paths:string[],pattern:RegExp)=>paths.find(p=>pattern.test(p.split('/').pop()??''))
+      const channel=(chain:string[],rule:RegExp)=>find(chain,rule)??find(slot!.textures,rule)??(chain.length===1?chain[0]:undefined)
+      const color=await map(channel(slot.baseColor,/(?:^|[_-])(?:base[_-]?colou?r|albedo|diffuse|color|d|bc)(?:[_.-]|$)/i),true)
+      const normal=await map(channel(slot.normal,/(?:^|[_-])(?:normal|nor|nrm|n)(?:[_.-]|$)/i))
+      const orm=find(slot.textures,/(?:^|[_-])orm(?:[_.-]|$)/i)
+      const roughness=await map(channel(slot.roughness??[],/(?:^|[_-])(?:roughness|rough|orm)(?:[_.-]|$)/i)??orm)
+      const metalness=await map(channel(slot.metallic??[],/(?:^|[_-])(?:metalness|metallic|orm)(?:[_.-]|$)/i)??orm)
+      const occlusion=await map(channel(slot.occlusion??[],/(?:^|[_-])(?:ambientocclusion|ao|orm)(?:[_.-]|$)/i)??orm)
+      signal.throwIfAborted()
+      if(!color&&!normal&&!roughness&&!metalness&&!occlusion)continue
+      const standard=new THREE.MeshStandardMaterial({
+        name:mat.name,map:color,normalMap:normal,metalnessMap:metalness,roughnessMap:roughness,aoMap:occlusion,
+        color:color?0xffffff:0xbfc3c9,normalScale:new THREE.Vector2(1,-1),
+        metalness:metalness?1:0.05,roughness:roughness?1:0.62,side:slot.twoSided?THREE.DoubleSide:mat.side,
+        transparent:slot.translucent||mat.transparent,opacity:slot.translucent?0.32:mat.opacity,
+        depthWrite:!slot.translucent
+      })
+      if(Array.isArray(mesh.material))mesh.material[i]=standard
+      else mesh.material=standard
+      mat.dispose()
+    }
+  }
+  return errors
+}
+
 async function renderModel(host: HTMLDivElement, asset: Asset, files: PreviewFiles, signal: AbortSignal,
   info: (label: string) => void, thumbnail: (url: string) => void, viewer?:Viewer) {
   const THREE = await import('three')
@@ -85,7 +162,13 @@ async function renderModel(host: HTMLDivElement, asset: Asset, files: PreviewFil
     if (typeof path !== 'string') throw Error('材质包含未授权的外部引用')
     return convertFileSrc(path)
   })
-  if (Object.keys(files.dependencies).some(x=>/\.tga$/i.test(x))) {
+  if(asset.format==='FBX'&&files.slots?.length){
+    // UE stores the author's original workstation paths in FBX, even when
+    // the exported TGAs live elsewhere. Resolve UE maps explicitly below.
+    const embedded=new THREE.TextureLoader(manager)
+    embedded.load=()=>new THREE.Texture<HTMLImageElement>()
+    manager.addHandler(/^\./,embedded)
+  }else if (Object.keys(files.dependencies).some(x=>/\.tga$/i.test(x))) {
     const { TGALoader } = await import('three/addons/loaders/TGALoader.js')
     manager.addHandler(/\.tga$/i,new TGALoader(manager))
   }
@@ -96,6 +179,9 @@ async function renderModel(host: HTMLDivElement, asset: Asset, files: PreviewFil
     const { FBXLoader } = await import('three/addons/loaders/FBXLoader.js')
     signal.throwIfAborted()
     model = new FBXLoader(manager).parse(data, '')
+    if(files.slots?.length)model.traverse(node=>{
+      if(/^(?:UCX|UBX|USP|UCP)_/i.test(node.name)||/_LOD[1-9]\d*$/i.test(node.name))node.visible=false
+    })
   } else if (asset.format==='OBJ') {
     const { OBJLoader } = await import('three/addons/loaders/OBJLoader.js')
     const loader = new OBJLoader(manager)
@@ -116,6 +202,10 @@ async function renderModel(host: HTMLDivElement, asset: Asset, files: PreviewFil
   }
   if (signal.aborted) {release(model); return}
   signal.addEventListener('abort',()=>release(model),{once:true})
+  if(asset.format==='FBX'&&files.slots?.length){
+    if(await applyUnrealMaps(THREE,model,files,fetchSource,signal))loadError='部分 UE 贴图解码失败'
+    signal.throwIfAborted()
+  }
   const bounds = new THREE.Box3().setFromObject(model)
   const radius = bounds.getBoundingSphere(new THREE.Sphere()).radius
   if (bounds.isEmpty() || !Number.isFinite(radius) || radius<=0) throw Error('未找到可显示的几何体')
@@ -150,15 +240,15 @@ async function renderModel(host: HTMLDivElement, asset: Asset, files: PreviewFil
       frame=0
       if(signal.aborted)return
       try {
-        if(first)textureCount=0
-        if(first)model.traverse(node=>{
+        const used=new Set<Three.Texture>()
+        if(first)model.traverseVisible(node=>{
           const mesh=node as Three.Mesh
           if(!mesh.material)return
           for(const mat of Array.isArray(mesh.material)?mesh.material:[mesh.material]){
             for(const value of Object.values(mat)){
               const map=value as Three.Texture
               if(!map?.isTexture || !map.image)continue
-              textureCount++
+              used.add(map)
               const im=map.image as HTMLImageElement|ImageBitmap|HTMLCanvasElement
               const max=Math.max(im.width,im.height)
               if(max<=2048 || !Number.isFinite(max) || !(im instanceof HTMLImageElement || im instanceof ImageBitmap || im instanceof HTMLCanvasElement))continue
@@ -177,9 +267,12 @@ async function renderModel(host: HTMLDivElement, asset: Asset, files: PreviewFil
             }
           }
         })
+        if(first)textureCount=used.size
         renderer.render(scene,camera)
         const triangles=renderer.info.render.triangles
-        const label=triangles.toLocaleString()+' 三角面'+(limited?' · 贴图 ≤ 2K':'')+(loadError?' · '+loadError:'')
+        const label=triangles.toLocaleString()+' 三角面'+
+          (files.proxies?' · 1K 预览贴图':limited?' · 贴图 ≤ 2K':'')+
+          (files.slots?.length&&textureCount?' · 近似材质':'')+(loadError?' · '+loadError:'')
         info(label)
         if(viewer&&!waiting)Object.assign(viewer,{status:'ready',triangles,textures:textureCount,detail:label})
         if(first){
@@ -312,7 +405,7 @@ async function makeCard(asset:Asset,outer:AbortSignal,remember:Save){
   }
 }
 
-export function useThumbnails(assets:Asset[],active?:string,enabled=true){
+export function useThumbnails(assets:Asset[],active?:string,enabled=true,scope='.card[data-asset]'){
   const [thumbs,setThumbs]=useState<Record<string,string>>({})
   const urls=useRef<Record<string,string>>({})
   function remember(id:string,url:string){
@@ -326,11 +419,16 @@ export function useThumbnails(assets:Asset[],active?:string,enabled=true){
     setThumbs({})
     if(!assets.length)return
     let cancelled=false
-    void desktop<Record<string,string>>('cached_thumbnails',{assetIds:assets.map(a=>a.id)}).then(result=>{
-      if(cancelled)return
-      urls.current={...result,...urls.current}
-      setThumbs(urls.current)
-    }).catch(()=>{})
+    const load=async()=>{
+      for(let start=0;start<assets.length;start+=60){
+        const assetIds=assets.slice(start,start+60).map(a=>a.id)
+        const result=await desktop<Record<string,string>>('cached_thumbnails',{assetIds})
+        if(cancelled)return
+        urls.current={...result,...urls.current}
+        setThumbs(urls.current)
+      }
+    }
+    void load().catch(()=>{})
     return ()=>{cancelled=true}
   },[assets])
   useEffect(()=>{
@@ -348,7 +446,7 @@ export function useThumbnails(assets:Asset[],active?:string,enabled=true){
       timer=undefined
       if(document.hidden||page.signal.aborted)return
       const asset=assets.find(a=>visible.has(a.id)&&a.id!==active&&!urls.current[a.id]&&!attempted.has(a.id)&&
-        a.size<4*1024*1024&&(models.includes(a.format)||textures.includes(a.format)))
+        (a.size<4*1024*1024||(a.format==='TGA'&&a.ueClass))&&(models.includes(a.format)||textures.includes(a.format)))
       if(!asset)return
       attempted.add(asset.id)
       running=true
@@ -368,7 +466,7 @@ export function useThumbnails(assets:Asset[],active?:string,enabled=true){
       }
       schedule(600)
     })
-    document.querySelectorAll('[data-asset]').forEach(el=>observer.observe(el))
+    document.querySelectorAll(scope).forEach(el=>observer.observe(el))
     const resume=()=>schedule(550)
     document.addEventListener('visibilitychange',resume)
     return ()=>{
@@ -377,18 +475,19 @@ export function useThumbnails(assets:Asset[],active?:string,enabled=true){
       observer.disconnect()
       document.removeEventListener('visibilitychange',resume)
     }
-  },[assets,active,enabled])
+  },[assets,active,enabled,scope])
   return {thumbs,remember}
 }
 
-export default function Preview({asset,thumbnail,viewer}:{asset:Asset,thumbnail:Save,viewer:{current:Viewer|null}}){
+export default function Preview({asset,thumbnail,poster,viewer}:{asset:Asset,thumbnail:Save,poster?:string,viewer:{current:Viewer|null}}){
   const host=useRef<HTMLDivElement>(null)
   const [manual,setManual]=useState(false)
   const [warning,setWarning]=useState('')
   const [info,setInfo]=useState('')
   const [error,setError]=useState('')
   const model=models.includes(asset.format)
-  const supported=model||textures.includes(asset.format)
+  const audio=['WAV','MP3','FLAC','OGG'].includes(asset.format)
+  const supported=model||audio||textures.includes(asset.format)
   const save=useRef(thumbnail)
   save.current=thumbnail
   const current=useRef(asset)
@@ -414,7 +513,21 @@ export default function Preview({asset,thumbnail,viewer}:{asset:Asset,thumbnail:
           return
         }
         const capture=(url:string)=>{if(!signal.aborted)storeImage(asset,files,url,save.current)}
-        if(model)await renderModel(node,asset,files,signal,setInfo,capture,status)
+        if(audio){
+          const player=document.createElement('audio')
+          player.controls=true
+          player.preload='metadata'
+          player.addEventListener('loadedmetadata',()=>{
+            if(signal.aborted)return
+            const detail=asset.format+' · '+player.duration.toFixed(1)+' 秒'
+            setInfo(detail);Object.assign(status,{status:'ready',detail})
+          })
+          player.addEventListener('error',()=>{if(!signal.aborted){setError('无法解码此音频');status.status='error'}})
+          signal.addEventListener('abort',()=>{player.pause();player.removeAttribute('src');player.load()},{once:true})
+          player.src=convertFileSrc(files.path)
+          node.appendChild(player)
+        }
+        else if(model)await renderModel(node,asset,files,signal,setInfo,capture,status)
         else{
           const img=await loadImage(asset,files,signal)
           try{
@@ -432,10 +545,10 @@ export default function Preview({asset,thumbnail,viewer}:{asset:Asset,thumbnail:
       }
     },160)
     return ()=>{if(viewer.current===status)viewer.current=null;clearTimeout(timer);ctrl.abort();node.replaceChildren()}
-  },[asset.id,manual,model,supported,viewer])
+  },[asset.id,manual,model,audio,supported,viewer])
   return <div className="preview">
     <div ref={host} className="surface"/>
-    {error?<p className="error">{error}</p>:!supported?<div className="center"><Box/><span>{asset.format} · 仅索引</span></div>:
+    {error?<p className="error">{error}</p>:!supported&&poster?<><img src={poster} alt={asset.name}/><span className="preview-info">{asset.ueClass??asset.format} · UE 缩略图</span></>:!supported?<div className="center"><Box/><span>{asset.ueClass??asset.format} · {asset.ueClass?'UE 原包':'仅索引'}</span></div>:
       warning?<div className="manual-preview"><span>{warning}</span><button onClick={()=>{setWarning('');setManual(true)}}>加载大文件</button><small>解码可能占用较多内存</small></div>:
       !info?<LoaderCircle className="spin"/>:null}
     {model&&info&&<button className="reset" aria-label="重置相机" title="重置相机" onClick={()=>host.current?.dispatchEvent(new Event('reset-camera'))}><RotateCcw/></button>}

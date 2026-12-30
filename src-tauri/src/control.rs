@@ -31,11 +31,11 @@ pub fn tools() -> Vec<Value> {
         "page":{"type":"string","enum":["assets","ue","plans","agent"]},"projectId":id
     }),&["page"],false);
     register("browse_assets","Show indexed assets in the desktop. Optional filters, library, layout and page. Returns the IDs and names of matching items. Use preview_asset to see one.",json!({
-        "libraryId":id, "kind":{"type":"string","enum":["static_mesh","texture","material","unreal"]},
+        "libraryId":id, "kind":{"type":"string","enum":crate::ue_index::KINDS},
         "query":{"type":"string","maxLength":200},"layout":{"type":"string","enum":["list","grid"]},
         "offset":{"type":"integer","minimum":0,"maximum":2147483647}
     }),&[],false);
-    register("select_assets","Select up to 32 indexed models or textures in one library. The first becomes the active preview. Pass [] to clear checkboxes.",json!({
+    register("select_assets","Select up to 32 indexed source models, textures or WAV files in one library. The first becomes the active preview. Pass [] to clear checkboxes.",json!({
         "assetIds":{"type":"array","minItems":0,"maxItems":32,"uniqueItems":true,"items":id}
     }),&["assetIds"],false);
     register("preview_asset","Open one indexed asset, optionally choose the camera angle and zoom and return its rendered preview. Large assets still require a local click. No arbitrary files.",json!({
@@ -45,7 +45,7 @@ pub fn tools() -> Vec<Value> {
         "assetId":id,"angle":angle,"zoom":zoom,"capture":capture
     }),&["angle"],false);
     register("capture_preview","Return only the current asset preview as a PNG. No screen or desktop capture. Optional assetId checks the active selection.",json!({"assetId":id}),&[],true);
-    register("get_asset_thumbnail","Fetch an indexed asset's cached WebP thumbnail. Works offline. Use preview_asset if not cached yet.",json!({"assetId":id}),&["assetId"],true);
+    register("get_asset_thumbnail","Fetch an indexed asset's cached thumbnail (WebP, JPEG or PNG). Works offline. Use preview_asset if not cached yet.",json!({"assetId":id}),&["assetId"],true);
     register("show_plan","Display a pending or completed plan for human review in the desktop. Never confirms or executes it.",json!({"planId":id}),&["planId"],false);
     register("request_library_picker","Ask the user to select an asset folder in the desktop's system picker. The user decides the path.",json!({}),&[],false);
     register("request_project_picker","Open the desktop picker for a running Unreal project. The user chooses a .uproject. Does not install a plugin.",json!({}),&[],false);
