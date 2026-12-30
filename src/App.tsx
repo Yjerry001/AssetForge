@@ -463,7 +463,7 @@ export default function App(){
         </div>
         {activeMap&&<div className="map-info row"><div className="copy">
           <strong title={activeMap.relativePath}>{activeMap.relativePath.split('/').pop()}</strong>
-          <small>{activeMap.format} · {size(activeMap.size)}</small>
+          <small>{activeMap.format} · {size(activeMap.size)} · ID {activeMap.id}</small>
         </div><button className="icon" title="在文件夹中显示贴图" onClick={()=>work('定位贴图',async()=>{await desktop('reveal_asset',{assetId:activeMap.id})})}><FolderOpen/></button></div>}
         <div className="section-heading">
           <h2>{asset.name}</h2>
